@@ -8,8 +8,9 @@ export const PROGRAM_METADATA_MAX_AGE_MS = 24 * 60 * 60_000;
 export interface GuideMetadataCache { schemaVersion: 1; observedAt: string; rows: GuideEntry[] }
 const safeText = (value: unknown, limit: number): value is string => typeof value === 'string' &&
   Boolean(value.trim()) && value.length <= limit && !/[\x00-\x1f]|https?:\/\/|(?:token|credential|password|signature)=/i.test(value);
-const pastTimestamp = (value: unknown, now: number): value is string => typeof value === 'string' &&
-  /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value) && Number.isFinite(Date.parse(value)) && Date.parse(value) <= now;
+const timestamp = (value: unknown): value is string => typeof value === 'string' &&
+  /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value) && Number.isFinite(Date.parse(value));
+const pastTimestamp = (value: unknown, now: number): value is string => timestamp(value) && Date.parse(value) <= now;
 /** Whitelist presentation only. Never deserialize targets or session authority. Old rows keep
  * their identity/order; program text expires after one day without renewing observation age. */
 export function readGuideCache(raw: unknown, now = Date.now()): GuideMetadataCache | null {
@@ -30,6 +31,8 @@ export function readGuideCache(raw: unknown, now = Date.now()): GuideMetadataCac
       programs: programFresh ? guidePrograms(row.programs) : [],
       programTitle: programFresh && safeText(row.programTitle, 300) ? row.programTitle : undefined,
       nextProgramTitle: programFresh && safeText(row.nextProgramTitle, 300) ? row.nextProgramTitle : undefined,
+      ...(programFresh && timestamp(row.programStart) ? { programStart: row.programStart } : {}),
+      ...(programFresh && timestamp(row.programEnd) ? { programEnd: row.programEnd } : {}),
       observedAt: row.observedAt, evidenceClass: 'LIVE', metadataSource: 'CACHED', available: false, target: null });
   }
   return { schemaVersion: 1, observedAt: cache.observedAt, rows };

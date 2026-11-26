@@ -14,13 +14,14 @@ type Attempt = { id: string; slotId: string; generation: number; itemId: string;
 interface Host {
   startupUrl?: string;
   captureReplacement?(owner: Owner): Promise<void>;
-  available?(service: string): Promise<boolean>; uuid(): string; serial<T>(fn: () => Promise<T>): Promise<T>; notify(): Promise<void>;
+  available?(service: string, url: string): Promise<boolean>; uuid(): string; serial<T>(fn: () => Promise<T>): Promise<T>; notify(): Promise<void>;
+  nativeWindowMatches?(owner: Owner, tab: Tab, url?: string): boolean | undefined;
   get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void>;
   legacy(): Promise<{ tabId: number; windowId: number; url: string; original: boolean; createdHere: boolean }[]>;
   absent(id: number): Promise<boolean>;
   liveTabs(): number[]; pending(): number; target(channelId: string): string | undefined;
   preflight(count: number, newOriginal: boolean): Promise<ActionResult>; getTab(id: number): Promise<Tab>;
-  create(): Promise<Tab>; mute(owner: Owner, replacement: boolean): Promise<void>;
+  create(url: string): Promise<Tab>; mute(owner: Owner, replacement: boolean): Promise<void>;
   navigate(owner: Owner, url: string): Promise<void>; cleanup(owner: Owner, url: string): Promise<boolean>;
   enroll(owner: Owner, channelId: string, original: boolean, recovering?: boolean): Promise<void>;
   verify(binding: PlayerBinding, channelId: string, url: string): Promise<boolean>;
@@ -42,7 +43,9 @@ export function validQueueIntent(raw: unknown): raw is QueueIntent {
   const r = raw as Record<string, unknown>;
   if (!isUUID(r.requestId) || !Number.isSafeInteger(r.revision) || Number(r.revision) < 0) return false;
   const fields: Record<string, string[]> = { 'retry-storage': [], enqueue: ['content', 'label'], edit: ['itemId', 'content', 'label'], move: ['itemId', 'offset'], remove: ['itemId'], cancel: ['itemId'], play: ['itemId', 'slotId', 'generation'], 'confirm-closed': ['slotId', 'generation'], focus: ['slotId', 'generation'] };
-  if (typeof r.action !== 'string' || !fields[r.action] || Object.keys(r).some(k => !['action', 'requestId', 'revision', ...fields[r.action as string]].includes(k))) return false;
+  if (typeof r.action !== 'string' || !Object.hasOwn(fields, r.action)) return false;
+  const required = fields[r.action];
+  if (required.some(k => !Object.hasOwn(r, k)) || Object.keys(r).some(k => !['action', 'requestId', 'revision', ...required].includes(k))) return false;
   if ('itemId' in r && !isUUID(r.itemId) || 'slotId' in r && !isUUID(r.slotId)) return false;
   if (['play', 'confirm-closed', 'focus'].includes(r.action) && (!Number.isSafeInteger(r.generation) || Number(r.generation) < 0)) return false;
   if (['enqueue', 'edit'].includes(r.action) && (!sanitizeContent(r.content) || typeof r.label !== 'string' || r.label.length > 200)) return false;
@@ -68,13 +71,15 @@ export function createMixedWorkspace(host: Host) {
       });
       loaded = true;
       for (const c of record()?.claims ?? []) states[c.slotId] = c.phase === 'claimed' ? 'Interrupted opening — confirm its window is closed' : 'Interrupted — retry explicitly';
-      // Never replay or consume saved claims. Reattach only exact known YTTV identities.
+      // Never replay or consume saved claims. Reattach only exact known resources.
       for (const o of record()?.ownership ?? []) {
         try {
           const tab = await host.getTab(o.tabId);
-          if (tab.windowId !== o.windowId || tab.url !== o.ordinaryUrl || isPlayerStartUrl(o.ordinaryUrl) && o.ordinaryUrl !== host.startupUrl || !['yttv', 'youtube', 'prime-video', 'netflix'].includes(o.service)) { states[o.slotId] = 'Player changed — native controls available'; continue; }
+          const nativeWindow = host.nativeWindowMatches?.(o, tab);
+          if (tab.windowId !== o.windowId || !(nativeWindow ?? (tab.url === o.ordinaryUrl)) || isPlayerStartUrl(o.ordinaryUrl) && o.ordinaryUrl !== host.startupUrl) { states[o.slotId] = 'Player changed — native controls available'; continue; }
           const item = record()?.items.find(i => i.id === record()?.claims.find(c => c.slotId === o.slotId)?.itemId);
           if (!host.liveTabs().includes(o.tabId) || o.service !== 'yttv') await host.enroll(o, item?.content.service === 'yttv' ? item.content.channelId : 'restored-player', record()!.slots.find(s => s.id === o.slotId)?.role === 'original', true);
+          if (nativeWindow) states[o.slotId] = 'Prime Video window available — use native controls';
         } catch { states[o.slotId] = 'Player unavailable — confirm it is closed'; }
       }
     })();
@@ -102,7 +107,7 @@ export function createMixedWorkspace(host: Host) {
   async function exact(a: Attempt) {
     if (!current(a) || !a.resource) return false;
     const tab = await host.getTab(a.resource.tabId).catch(() => undefined);
-    return current(a) && tab?.windowId === a.resource.windowId && (tab.url === a.resource.ordinaryUrl || tab.url === a.url || tab.pendingUrl === a.url);
+    return current(a) && tab?.windowId === a.resource.windowId && (tab.url === a.resource.ordinaryUrl || tab.url === a.url || tab.pendingUrl === a.url || host.nativeWindowMatches?.(a.resource, tab, a.url));
   }
   async function cleanLate(a: Attempt, owner: Owner) {
     const closed = await host.cleanup(owner, host.startupUrl ?? 'about:blank').catch(() => false);
@@ -118,7 +123,7 @@ export function createMixedWorkspace(host: Host) {
       if (!a.resource) {
         // Browser creation is intentionally outside the serialized phase. The durable claim already exists.
         a.createPending = true;
-        const tab = await host.create();
+        const tab = await host.create(a.url);
         a.createPending = false; a.created = true;
         await host.serial(async () => {
           if (!tab.id || !Number.isInteger(tab.windowId)) throw Error('UNCERTAIN');
@@ -133,7 +138,7 @@ export function createMixedWorkspace(host: Host) {
       if (!await exact(a)) throw Error('SUPERSEDED');
       await host.mute(a.resource!, replacement);
       if (!await exact(a)) throw Error('SUPERSEDED');
-      if (host.available && !await host.available(a.service)) throw Error(a.service === 'netflix' ? 'NETFLIX_ACCESS_REQUIRED' : a.service === 'prime-video' ? 'PRIME_VIDEO_ACCESS_REQUIRED' : 'YOUTUBE_ACCESS_REQUIRED');
+      if (host.available && !await host.available(a.service, a.url)) throw Error(a.service === 'netflix' ? 'NETFLIX_ACCESS_REQUIRED' : a.service === 'prime-video' ? 'PRIME_VIDEO_ACCESS_REQUIRED' : 'YOUTUBE_ACCESS_REQUIRED');
       const fresh = a.service !== 'yttv' ? a.url : host.target(a.channelId); if (!fresh || fresh !== a.url) throw Error('TARGET_UNAVAILABLE');
       // Publish expected navigation before dispatch, so its event does not revoke itself.
       a.phase = 'navigating';
@@ -201,18 +206,19 @@ export function createMixedWorkspace(host: Host) {
         } else if (intent.action === 'play') {
           const item = r.items.find(i => i.id === intent.itemId), slot = r.slots.find(s => s.id === intent.slotId);
           if (!item || !slot || slot.generation !== intent.generation) throw Error('STALE_QUEUE');
-          if (host.available && !await host.available(item.content.service)) throw Error(item.content.service === 'netflix' ? 'NETFLIX_ACCESS_REQUIRED' : item.content.service === 'prime-video' ? 'PRIME_VIDEO_ACCESS_REQUIRED' : 'YOUTUBE_ACCESS_REQUIRED');
+          const url = item.content.service !== 'yttv' ? item.content.url : host.target(item.content.channelId); if (!url) throw Error('TARGET_UNAVAILABLE');
+          if (host.available && !await host.available(item.content.service, url)) throw Error(item.content.service === 'netflix' ? 'NETFLIX_ACCESS_REQUIRED' : item.content.service === 'prime-video' ? 'PRIME_VIDEO_ACCESS_REQUIRED' : 'YOUTUBE_ACCESS_REQUIRED');
           const old = r.claims.find(c => c.slotId === slot.id || c.itemId === item.id);
           if (old && (old.slotId !== slot.id || old.phase === 'claimed' || ['creating', 'navigating', 'observing', 'committing'].includes(attempts.get(old.slotId)?.phase ?? ''))) throw Error('BUSY');
           const owner = r.ownership.find(o => o.slotId === slot.id);
           if (!owner && !canAddManagedFeed(mixedCapacity(r, host.liveTabs(), host.pending()))) throw Error('CAPACITY');
           if (owner) {
             const tab = await host.getTab(owner.tabId);
-            if (isPlayerStartUrl(owner.ordinaryUrl) && owner.ordinaryUrl !== host.startupUrl || tab.windowId !== owner.windowId || (tab.url !== owner.ordinaryUrl && !(owner.service === 'yttv' && tab.url && watchNavigationUrl(tab.url) === tab.url))) throw Error('SUPERSEDED');
+            const matches = host.nativeWindowMatches?.(owner, tab) ?? (tab.url === owner.ordinaryUrl || owner.service === 'yttv' && tab.url && watchNavigationUrl(tab.url) === tab.url);
+            if (isPlayerStartUrl(owner.ordinaryUrl) && owner.ordinaryUrl !== host.startupUrl || tab.windowId !== owner.windowId || !matches) throw Error('SUPERSEDED');
             // Explicit replacement can reuse a same-service native channel change, never another service.
-            owner.ordinaryUrl = tab.url!;
+            if (owner.service === 'yttv' && tab.url) owner.ordinaryUrl = tab.url;
           }
-          const url = item.content.service !== 'yttv' ? item.content.url : host.target(item.content.channelId); if (!url) throw Error('TARGET_UNAVAILABLE');
           const placement = await host.preflight(mixedCapacity(r, host.liveTabs(), host.pending()) + (owner ? 0 : 1), !owner && slot.role === 'original'); if (!placement.ok) return placement;
           if (owner) await host.captureReplacement?.(owner);
           const a: Attempt = { id: host.uuid(), itemId: item.id, slotId: slot.id, generation: slot.generation + 1, epoch, url, channelId: item.content.service === 'youtube' ? item.content.videoId : item.content.service !== 'yttv' ? item.content.titleId : item.content.channelId, service: item.content.service, phase: owner ? 'navigating' : 'creating', resource: owner, deadline: Date.now() + 30_000 };
@@ -269,9 +275,9 @@ export function createMixedWorkspace(host: Host) {
         r.ownership.push({ slotId: slot.id, service: 'yttv', tabId: tab.id!, windowId: tab.windowId, ordinaryUrl: tab.url!, createdHere: false });
       });
     },
-    async reserveLegacy(original: boolean) {
+    async reserveLegacy(original: boolean, order?: number) {
       if (!store.snapshot.writable) throw Error('STORAGE_UNAVAILABLE');
-      const r = record()!, slot = r.slots.find(s => (original ? s.role === 'original' : s.role === 'added') && !r.ownership.some(o => o.slotId === s.id) && !r.claims.some(c => c.slotId === s.id));
+      const r = record()!, slot = r.slots.find(s => (original ? s.role === 'original' : s.role === 'added') && (order === undefined || s.order === order) && !r.ownership.some(o => o.slotId === s.id) && !r.claims.some(c => c.slotId === s.id));
       if (!slot || !canAddManagedFeed(mixedCapacity(r, host.liveTabs()))) throw Error('CAPACITY');
       const operationId = host.uuid();
       await persist(r => {
@@ -299,12 +305,27 @@ export function createMixedWorkspace(host: Host) {
       });
       delete states[c.slotId];
     },
+    async finishPrepared(operationId: string, tab: Tab, service: 'yttv' | 'prime-video', url: string) {
+      const claim = record()?.claims.find(c => c.operationId === operationId);
+      if (!claim || claim.phase !== 'resource-bound' || claim.tabId !== tab.id || claim.windowId !== tab.windowId || tab.mutedInfo?.muted !== true) throw Error('SUPERSEDED');
+      await persist(r => {
+        Object.assign(r.ownership.find(o => o.slotId === claim.slotId)!, { service, ordinaryUrl: url });
+        r.claims = r.claims.filter(c => c.operationId !== operationId);
+      });
+      states[claim.slotId] = service === 'prime-video' ? 'Use Watch Live in Prime Video' : 'Waiting for native player';
+      return record()!.ownership.find(o => o.slotId === claim.slotId)!;
+    },
     snapshot(): MixedSnapshot { const s = store.snapshot; return { ...s, states: { ...states } }; },
     capacity() { return mixedCapacity(record(), host.liveTabs(), host.pending()); },
     unavailable() { return loaded && !store.snapshot.writable; },
     blocked() { return loaded && (!store.snapshot.writable || Boolean(record()?.claims.length)); },
-    revokeService(service: string) {
-      for (const a of attempts.values()) if (a.service === service) { a.phase = 'cancelled'; states[a.slotId] = 'Access removed — enable service and retry explicitly'; }
+    channelChangeBlocked(tabId: number) {
+      const r = record();
+      // Native attention is a playback limitation. It does not reserve another player's tab.
+      return loaded && (!store.snapshot.writable || Boolean(r?.claims.some(c => c.tabId === tabId)));
+    },
+    revokeService(service: string, needsPermission: (url: string) => boolean = () => true) {
+      for (const a of attempts.values()) if (a.service === service && needsPermission(a.url)) { a.phase = 'cancelled'; states[a.slotId] = 'Access removed — enable service and retry explicitly'; }
     },
     revoke(tabId: number, url?: string) {
       const matching = [...attempts.values()].filter(a => a.resource?.tabId === tabId);

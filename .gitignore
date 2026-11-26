@@ -28,6 +28,7 @@ venv/
 # Native macOS build and personal Xcode state
 .build/
 DerivedData/
+apps/native/TVRemote.xcodeproj/
 xcuserdata/
 *.xcuserstate
 

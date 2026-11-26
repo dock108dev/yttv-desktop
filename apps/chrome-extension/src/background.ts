@@ -1,8 +1,8 @@
 import { autoConnectPlayers } from './auto-connect';
 import { createNetflixConnection, NETFLIX_NAMESPACE, netflixContent } from './netflix';
-import { createPrimeVideoConnection, PRIME_VIDEO_NAMESPACE, primeVideoContent } from './prime-video';
+import { amazonPrimeVideoContent, createPrimeVideoConnection, PRIME_VIDEO_NAMESPACE, primeVideoContent } from './prime-video';
 import { createYouTubeConnection, youtubeContent, YOUTUBE_NAMESPACE } from './youtube';
-import type { PlayerObservation, ProviderCommand } from '../../../packages/core/src/media';
+import type { MixedRecordV1, PlayerObservation, ProviderCommand } from '../../../packages/core/src/media';
 import { mediaObservation } from '../../../packages/yttv-adapter/src/media';
 import { createMixedWorkspace } from './mixed-workspace';
 import { cleanObservation, createGuideCatalog } from './observations';
@@ -20,7 +20,8 @@ import { createAudioFocusController, createAudioState, type AudioState } from '.
 import { watchNavigationUrl, type GuideEntry } from '../../../packages/core/src/index';
 import { createPreferencesStore, defaultPreferences, patchPreferences, recordConfirmedSwitch, type Preferences } from '../../../packages/storage/src/index';
 import { createGuideMetadataStore } from '../../../packages/storage/src/guide-cache';
-import { freshLiveTarget, type AdapterObservation } from '../../../packages/yttv-adapter/src/index';
+import { NATIVE_VIEWING_KEY, sanitizeNativeViewingOptions, sanitizeViewingSetup, VIEWING_SETUP_KEY, type NativeViewingOptions, type ViewingSetup } from '../../../packages/storage/src/viewing-session';
+import { currentGuideProgramMatches, freshGuideTune, freshLiveTarget, type AdapterObservation } from '../../../packages/yttv-adapter/src/index';
 import type { ActionResult, DesktopSnapshot, UIManagedPane } from '../../../packages/ui/src/types';
 import { envelope, isMessage, validCommand, type Command } from './adapter';
 import { createFailureDiagnostics, restoredAudioDiagnostics } from './diagnostics';
@@ -38,6 +39,8 @@ async function readSession(key: string): Promise<Record<string, unknown>> {
 
 
 const SESSION_KEY = 'yttv-desktop.managed-windows.v1';
+const NATIVE_PRIME_WINDOW_KEY = 'yttv-desktop.native-prime-windows.v1';
+const VIEWING_TABS_KEY = 'yttv-desktop.viewing-tabs.v1';
 const VOLUME_KEY = 'yttv-desktop.player-volume.v1';
 const AUDIO_LOG_KEY = 'yttv-desktop.audio-log.v1';
 const workerStartedAt = new Date().toISOString();
@@ -65,7 +68,8 @@ function logVolume(tabId: number, volume: number, result: string, failure?: stri
   volumeDiagnostics = volumeDiagnostics.slice(-16);
 }
 let audioEnableTarget: { tabId: number; playerKey: string; documentId?: string } | undefined;
-const playerIdentities = new Map<number, { playerKey: string; documentId?: string }>();
+type PlayerIdentity = { playerKey: string; documentId?: string };
+const playerIdentities = new Map<number, PlayerIdentity>();
 let audioDiagnostics: NonNullable<DesktopSnapshot['audioDiagnostics']> = [];
 let audioLogQueue: Promise<unknown> = Promise.resolve();
 const DRAWER_KEY = 'yttv-desktop.open-drawers.v1';
@@ -95,13 +99,32 @@ const tabAudio = new Map<number, { tabMuted: boolean | null; tabMuteReason?: str
 const guideCatalog = createGuideCatalog();
 const guideSync = createGuideSync(chrome, () => notify());
 let remoteGuideRequested = false;
+let viewingSetup: ViewingSetup | undefined;
+let viewingNative: NativeViewingOptions | undefined;
+let viewingSetupReadable = true;
+let viewingTabs: { top?: number; prime?: number } = {};
+let viewingWork: Promise<ActionResult> | undefined;
+let viewingWorkKey: string | undefined;
+let viewingMessage: string | undefined;
+let checkSelectedGuide: (() => void) | undefined;
 let expirySyncGeneration: string | undefined;
 const playingSeen = new Set<number>();
-async function syncGuide(explicit = false) {
+async function syncGuide(explicit = false, allowCold = remoteGuideRequested) {
   await init;
-  for (const tabId of controlledIds()) {
+  const controlled = controlledIds();
+  const managedWindows = new Set<number>();
+  for (const tabId of controlled) {
     const tab = await chrome.tabs.get(tabId).catch(() => undefined);
-    if (tab && (isYTTV(tab.url) || optionalOwner(tabId))) { await guideSync.request(tab.windowId, explicit); return; }
+    if (!tab) continue;
+    managedWindows.add(tab.windowId);
+    if (tabId !== viewingTabs.top && tabId !== viewingTabs.prime && (isYTTV(tab.url) || optionalOwner(tabId))) {
+      await guideSync.request(tab.windowId, explicit); return;
+    }
+  }
+  if (allowCold) {
+    const normal = await chrome.windows.getAll?.({ windowTypes: ['normal'] }).catch(() => []);
+    const parent = normal?.find(window => window.id !== undefined && !managedWindows.has(window.id));
+    await guideSync.request(parent?.id, explicit);
   }
 }
 const observations = new Map<number, AdapterObservation>();
@@ -113,7 +136,7 @@ let drawerWriteQueue: Promise<void> = Promise.resolve();
 function runManaged<T>(operation: () => Promise<T>): Promise<T> {
   const next = managedQueue.catch(() => undefined).then(operation); managedQueue = next; return next;
 }
-const workspace = createWorkspace(chrome, controlledPanes, failures.record);
+const workspace = createWorkspace(chrome, controlledPanes, failures.record, primePlacementMatches);
 const areaPicker = createAreaPickerSession(chrome);
 const ok = (message?: string): ActionResult => ({ ok: true, message });
 const fail = (code: string, reason: string): ActionResult => ({ ok: false, code, reason });
@@ -145,6 +168,27 @@ const providerName = (id: number) => optionalOwner(id)?.service === 'netflix' ? 
 const forgetProviders = (id: number) => { youtube.forget(id); primeVideo.forget(id); netflix.forget(id); };
 const replacementVolumes = new Map<number, number>();
 const optionalOwner = (id: number) => mixed.snapshot().record?.ownership.find(o => o.tabId === id && (o.service === 'youtube' || o.service === 'prime-video' || o.service === 'netflix'));
+type MixedOwner = MixedRecordV1['ownership'][number];
+type NativePrimeWindow = { tabId: number; windowId: number; url: string };
+const nativePrimeWindows = new Map<number, NativePrimeWindow>();
+let nativePrimeWrites = Promise.resolve();
+function saveNativePrimeWindows() {
+  const next = nativePrimeWrites.catch(() => undefined).then(() => chrome.storage.session.set({ [NATIVE_PRIME_WINDOW_KEY]: [...nativePrimeWindows.values()] }));
+  nativePrimeWrites = next;
+  return next;
+}
+function nativePrimeWindowMatches(owner: MixedOwner, tab: Pick<chrome.tabs.Tab, 'id' | 'windowId' | 'url' | 'pendingUrl'>, url = owner.ordinaryUrl): boolean {
+  const bound = nativePrimeWindows.get(owner.tabId);
+  const compatibleUrl = (candidate?: string) => candidate === undefined || candidate === url || candidate === `${url}/`;
+  return Boolean(bound && bound.url === url && bound.windowId === owner.windowId && tab.id === owner.tabId && tab.windowId === owner.windowId
+    && compatibleUrl(tab.pendingUrl) && (compatibleUrl(tab.url) || isPlayerStart(chrome, tab.url) && tab.pendingUrl === url));
+}
+function isNativePrimeOwner(owner: MixedOwner) {
+  return owner.service === 'prime-video' && Boolean(amazonPrimeVideoContent(owner.ordinaryUrl) || nativePrimeWindows.has(owner.tabId));
+}
+function optionalWindowMatches(owner: MixedOwner, tab: chrome.tabs.Tab) {
+  return isNativePrimeOwner(owner) ? nativePrimeWindowMatches(owner, tab) : tab.url === owner.ordinaryUrl;
+}
 function acceptProvider(id: number, o: PlayerObservation) {
   if (o.capabilities.identity.state !== 'supported') { playerIdentities.delete(id); observations.delete(id); return; }
   playerIdentities.set(id, { playerKey: o.binding.playerKey, documentId: o.binding.documentId });
@@ -160,13 +204,14 @@ async function providerCommand(id: number, command: ProviderCommand) {
 }
 async function connectProviderOwner(id: number) {
   const owner = optionalOwner(id), slot = mixed.snapshot().record?.slots.find(s => s.id === owner?.slotId);
-  if (!owner || !slot) return;
+  if (!owner || !slot || isNativePrimeOwner(owner)) return;
   const o = await providerFor(id).connect({ service: owner.service, tabId: id, windowId: owner.windowId, slotId: slot.id, generation: slot.generation, workerEpoch: workerStartedAt, documentId: '', playerKey: '' }, owner.ordinaryUrl);
   if (o) acceptProvider(id, o);
 }
 const mixed = createMixedWorkspace({
   startupUrl: playerStartUrl(chrome),
-  available: service => service === 'netflix' ? netflix.permitted() : service === 'youtube' ? youtube.permitted() : service === 'prime-video' ? primeVideo.permitted() : Promise.resolve(true),
+  available: (service, url) => service === 'netflix' ? netflix.permitted() : service === 'youtube' ? youtube.permitted() : service === 'prime-video' && !amazonPrimeVideoContent(url) ? primeVideo.permitted() : Promise.resolve(true),
+  nativeWindowMatches: (owner, tab, url = owner.ordinaryUrl) => isNativePrimeOwner(owner) || amazonPrimeVideoContent(url) ? nativePrimeWindowMatches(owner, tab, url) : undefined,
   uuid: () => crypto.randomUUID(), serial: runManaged, notify,
   get: async key => (await chrome.storage.local.get(key))[key],
   set: async (key, value) => { await chrome.storage.local.set({ [key]: value }); },
@@ -192,7 +237,12 @@ const mixed = createMixedWorkspace({
     return workspace.snapshot(count).layout === 'auto' ? ok() : workspace.validateLayout(count);
   },
   getTab: id => chrome.tabs.get(id),
-  create: async () => { const w = await chrome.windows.create({ url: playerStartUrl(chrome), type: 'popup', focused: false, width: 780, height: 520 }); if (!w) throw Error('UNCERTAIN'); return readyPlayerWindow(chrome, w); },
+  create: async url => {
+    const type = amazonPrimeVideoContent(url) ? 'normal' : 'popup'; // Give the owner access to Chrome's tab sound controls.
+    const window = await chrome.windows.create({ url: playerStartUrl(chrome), type, focused: false, width: 780, height: 520 });
+    if (!window) throw Error('UNCERTAIN');
+    return readyPlayerWindow(chrome, window);
+  },
   captureReplacement: async owner => {
     if (owner.service === 'netflix') throw Error('NETFLIX_IDENTITY_UNVERIFIED');
     if (owner.service === 'prime-video') throw Error('PRIME_IDENTITY_UNVERIFIED');
@@ -211,9 +261,16 @@ const mixed = createMixedWorkspace({
     const tab = await chrome.tabs.get(owner.tabId);
     if (tab.windowId !== owner.windowId || tab.url !== owner.ordinaryUrl || tab.mutedInfo?.muted !== true) throw Error('SUPERSEDED');
     forgetProviders(owner.tabId); observations.delete(owner.tabId); playerIdentities.delete(owner.tabId); confirmedTabs.delete(owner.tabId);
-    await chrome.tabs.update(owner.tabId, { url, muted: true });
+    const updated = await chrome.tabs.update(owner.tabId, { url, muted: true });
+    if (amazonPrimeVideoContent(url)) {
+      // Host access is unnecessary to navigate. Record the exact browser resource, never a player identity.
+      if (updated?.id !== owner.tabId || updated.windowId !== owner.windowId || updated.mutedInfo?.muted !== true) throw Error('SUPERSEDED');
+      nativePrimeWindows.set(owner.tabId, { tabId: owner.tabId, windowId: owner.windowId, url });
+      await saveNativePrimeWindows().catch(() => failures.record('SESSION_WRITE_FAILED'));
+    }
   },
   cleanup: async (owner, url) => {
+    if (amazonPrimeVideoContent(url)) return false;
     const tab = await chrome.tabs.get(owner.tabId);
     if (tab.windowId !== owner.windowId || tab.url !== url || tab.pendingUrl) return false;
     const tabs = await chrome.tabs.query({ windowId: owner.windowId });
@@ -253,7 +310,11 @@ const mixed = createMixedWorkspace({
       (clean.playback.readyState ?? 0) >= 2 && Date.now() - Date.parse(clean.observedAt) >= 0 && Date.now() - Date.parse(clean.observedAt) < 10_000 &&
       latest?.url === url && latest.windowId === binding.windowId && latest.mutedInfo?.muted === true && playerIdentities.get(binding.tabId)?.documentId === binding.documentId && playerIdentities.get(binding.tabId)?.playerKey === binding.playerKey;
   },
-  focus: async owner => { const tab = await chrome.tabs.get(owner.tabId); if (tab.windowId !== owner.windowId) throw Error('SUPERSEDED'); await chrome.tabs.update(owner.tabId, { active: true }); await chrome.windows.update(owner.windowId, { focused: true }); },
+  focus: async owner => {
+    const tab = await chrome.tabs.get(owner.tabId);
+    if (tab.windowId !== owner.windowId || isNativePrimeOwner(owner) && !nativePrimeWindowMatches(owner, tab)) throw Error('SUPERSEDED');
+    await chrome.tabs.update(owner.tabId, { active: true }); await chrome.windows.update(owner.windowId, { focused: true });
+  },
   binding: tabId => { const identity = playerIdentities.get(tabId), windowId = tabId === mainTabId ? observations.has(tabId) ? mixed.snapshot().record?.ownership.find(o => o.tabId === tabId)?.windowId : undefined : panes.find(p => p.tabId === tabId)?.windowId;
     return identity?.documentId && windowId !== undefined ? { tabId, windowId, documentId: identity.documentId, playerKey: identity.playerKey } : undefined; },
   play: async binding => {
@@ -267,6 +328,26 @@ const init = (async () => {
     preferences = await preferencesStore.load();
   } catch { preferencesReadable = false; preferencePersistence = 'unavailable'; failures.record('PREFERENCES_READ_FAILED'); }
   await guideMetadata.load();
+
+  try {
+    const local = await chrome.storage.local.get([VIEWING_SETUP_KEY, NATIVE_VIEWING_KEY]);
+    const saved = local[VIEWING_SETUP_KEY];
+    viewingSetup = sanitizeViewingSetup(saved);
+    if (saved !== undefined && !viewingSetup) viewingSetupReadable = false;
+    const native = local[NATIVE_VIEWING_KEY];
+    viewingNative = sanitizeNativeViewingOptions(native);
+    if (native != null && !viewingNative) viewingSetupReadable = false;
+    const tabs = (await chrome.storage.session.get(VIEWING_TABS_KEY))[VIEWING_TABS_KEY] as typeof viewingTabs | undefined;
+    if (Number.isSafeInteger(tabs?.top) && tabs!.top! > 0) viewingTabs.top = tabs!.top;
+    if (Number.isSafeInteger(tabs?.prime) && tabs!.prime! > 0 && tabs?.prime !== viewingTabs.top) viewingTabs.prime = tabs!.prime;
+  } catch { viewingSetupReadable = false; failures.record('SESSION_READ_FAILED'); }
+
+  const savedNativeWindows = (await readSession(NATIVE_PRIME_WINDOW_KEY))[NATIVE_PRIME_WINDOW_KEY];
+  if (Array.isArray(savedNativeWindows)) for (const window of savedNativeWindows.slice(0, CURRENT_MANAGED_FEED_LIMIT)) {
+    if (Number.isInteger(window?.tabId) && Number.isInteger(window?.windowId) && typeof window?.url === 'string' && (amazonPrimeVideoContent(window.url) || primeVideoContent(window.url))) {
+      nativePrimeWindows.set(window.tabId, { tabId: window.tabId, windowId: window.windowId, url: window.url });
+    }
+  }
 
   const storedDrawers = (await readSession(DRAWER_KEY))[DRAWER_KEY];
   if (Array.isArray(storedDrawers)) {
@@ -349,7 +430,7 @@ function audioReadback(tabId?: number) {
 }
 async function mainPane(): Promise<Pane | null> {
   if (!mainTabId) return null;
-  try { const tab = await chrome.tabs.get(mainTabId); if (optionalOwner(mainTabId) ? tab.url !== optionalOwner(mainTabId)!.ordinaryUrl : !isYTTV(tab.url) && !(mainWasCreated && isPlayerStart(chrome, tab.url))) return null;
+  try { const tab = await chrome.tabs.get(mainTabId), owner = optionalOwner(mainTabId); if (owner ? !optionalWindowMatches(owner, tab) : !isYTTV(tab.url) && !(mainWasCreated && isPlayerStart(chrome, tab.url))) return null;
     const observed = observations.get(mainTabId);
     const requested = guideFor(mainTabId).find(e => e.target?.url === tab.url);
     const channelId = observed?.currentChannelId ?? requested?.channel.id ?? preferences.currentChannel ?? 'main-player';
@@ -363,6 +444,15 @@ function orderedAdded(): Pane[] {
   return [...panes].sort((a, b) => order(a) - order(b));
 }
 async function controlledPanes(): Promise<Pane[]> { const main = await mainPane(); return [...(main ? [main] : []), ...orderedAdded()]; }
+function primePlacementMatches(player: { tabId: number; windowId: number }, tab: chrome.tabs.Tab) {
+  const owner = optionalOwner(player.tabId);
+  if (owner?.service !== 'prime-video') return !panes.some(pane => pane.tabId === player.tabId && pane.service === 'prime-video');
+  if (owner.windowId !== player.windowId || tab.id !== owner.tabId) return false;
+  if (nativePrimeWindowMatches(owner, tab)) return true;
+  return Boolean(primeVideoContent(owner.ordinaryUrl)) && (
+    tab.url === owner.ordinaryUrl && (!tab.pendingUrl || tab.pendingUrl === owner.ordinaryUrl) ||
+    isPlayerStart(chrome, tab.url) && tab.pendingUrl === owner.ordinaryUrl);
+}
 async function setTabMuted(tabId: number, muted: boolean, cause: string, url?: string) {
   const row = { at: new Date().toISOString(), workerStartedAt, source: tabId === mainTabId ? 'main' : 'added', cause, muted, feeds: controlledIds().length,
     authority: audioFocusId === 'main' ? 'main' : audioFocusId ? 'added' : 'none', result: 'requested' };
@@ -513,8 +603,10 @@ async function observe(tabId: number, raw: AdapterObservation, preserveAudio = f
     const tab = await chrome.tabs.get(tabId).catch(() => undefined);
     if (clean.route === 'guide' && isGuideSyncURL(tab?.url) && tab?.mutedInfo?.muted === true) {
       guideCatalog.retain(clean.guide);
+      checkSelectedGuide?.();
       await guideMetadata.retain(clean.guide);
-      guideSync.observed(tabId, clean.guide.some(entry => freshLiveTarget(entry)) ? JSON.stringify(clean.guide) : '');
+      if (clean.guide.length) guideSync.scan(tabId, () => chrome.tabs.sendMessage(tabId, envelope({ type: 'SCAN_LIVE_GUIDE' }), { frameId: 0 }));
+      guideSync.observed(tabId, clean.guide.some(entry => freshLiveTarget(entry) || freshGuideTune(entry)) ? JSON.stringify(clean.guide) : '');
       await notify();
     }
     return;
@@ -533,7 +625,7 @@ async function observe(tabId: number, raw: AdapterObservation, preserveAudio = f
   if (advancing) confirmedTabs.add(tabId); else confirmedTabs.delete(tabId);
   if (clean.route === 'guide') await guideMetadata.retain(clean.guide);
   await readTabAudio(tabId);
-  if (mainTabId === undefined && !mainWasDesignated && !panes.some(pane => pane.tabId === tabId)) { mainTabId = tabId; mainWasDesignated = true; await saveControlIdentity(); }
+  if (mainTabId === undefined && !mainWasDesignated && !pendingFeedCreations && !panes.some(pane => pane.tabId === tabId)) { mainTabId = tabId; mainWasDesignated = true; await saveControlIdentity(); }
   if (controlledIds().includes(tabId)) guideCatalog.retain(clean.guide);
   if (controlledIds().includes(tabId) && clean.route === 'watch' && clean.playback.playing && !playingSeen.has(tabId)) {
     playingSeen.add(tabId); void syncGuide().catch(() => failures.record('GUIDE_SYNC_FAILED'));
@@ -561,7 +653,7 @@ async function chooseTab(requestingTabId?: number): Promise<number | undefined> 
   if (requestingTabId && (guideSync.owns(requestingTabId) || isGuideSyncURL((await chrome.tabs.get(requestingTabId).catch(() => undefined))?.url))) requestingTabId = undefined;
   if (!mainTabId && !mainWasDesignated && requestingTabId && !panes.some(pane => pane.tabId === requestingTabId)) { mainTabId = requestingTabId; mainWasDesignated = true; await saveControlIdentity(); }
   if (mainTabId) { try { const tab = await chrome.tabs.get(mainTabId); if (isYTTV(tab.url) || mainWasCreated && isPlayerStart(chrome, tab.url) || optionalOwner(mainTabId)) return mainTabId; } catch { mainTabId = undefined; } }
-  if (mainWasDesignated) return undefined;
+  if (mainWasDesignated || pendingFeedCreations) return undefined;
   if (mixed.snapshot().record?.ownership.some(o => mixed.snapshot().record?.slots.find(s => s.id === o.slotId)?.role === 'original')) return undefined;
   const tabs = (await chrome.tabs.query({ url: 'https://tv.youtube.com/*' })).filter(tab => !guideSync.owns(tab.id!) && !isGuideSyncURL(tab.url));
   if (tabs.filter(t => watchNavigationUrl(t.url ?? '')).length > CURRENT_MANAGED_FEED_LIMIT) return undefined;
@@ -605,7 +697,12 @@ function observedChannelName(pane: Pane): string {
 async function snapshot(requestingTabId?: number): Promise<DesktopSnapshot> {
   await workspace.ready;
   const tabId = await chooseTab(requestingTabId);
-  for (const pane of [...panes]) await requirePane(pane.id);
+  const nativePrimeWindowSlotIds: string[] = [];
+  for (const paneId of [...(tabId ? ['main'] : []), ...panes.map(pane => pane.id)]) {
+    const pane = await requirePane(paneId);
+    const owner = pane && optionalOwner(pane.tabId);
+    if (owner && isNativePrimeOwner(owner)) nativePrimeWindowSlotIds.push(owner.slotId);
+  }
   if (activePaneId && !(activePaneId === 'main' ? tabId : panes.some(p => p.id === activePaneId))) {
     activePaneId = tabId ? 'main' : panes[0]?.id; await saveControlIdentity();
   }
@@ -629,7 +726,8 @@ async function snapshot(requestingTabId?: number): Promise<DesktopSnapshot> {
   const primeVideoCandidates = primeVideoEnabled ? (await chrome.tabs.query({ url: 'https://www.primevideo.com/*' })).filter(t => primeVideoContent(t.url)).slice(0, 50).map(t => ({ tabId: t.id!, label: (t.title || 'Prime Video').slice(0, 150) })) : [];
   const netflixEnabled = await netflix.permitted();
   const netflixCandidates = netflixEnabled ? (await chrome.tabs.query({ url: 'https://www.netflix.com/*' })).filter(t => netflixContent(t.url)).slice(0, 50).map(t => ({ tabId: t.id!, label: (t.title || 'Netflix').slice(0, 150) })) : [];
-  return { netflixEnabled, netflixCandidates, primeVideoEnabled, primeVideoCandidates, youtubeEnabled, youtubeCandidates, mixed: mixed.snapshot(), openingDefaultShow: Boolean(firstStart), openPlayerWindowCount, unassignedPlayers, guideSyncStatus: guideSync.status, originalMissing, originalCandidates, workspace: { ...workspace.snapshot((tabId ? 1 : 0) + panes.length), enrolled: workspace.snapshot().enrolled && Boolean(tabId) }, pendingFeedCreations: Math.max(0, mixed.capacity() - controlledIds().length), feedLimit: CURRENT_MANAGED_FEED_LIMIT, mode: 'extension', connection: observation ? 'connected' : 'waiting',
+  return { netflixEnabled, netflixCandidates, primeVideoEnabled, primeVideoCandidates, youtubeEnabled, youtubeCandidates, mixed: { ...mixed.snapshot(), nativePrimeWindowSlotIds }, openingDefaultShow: Boolean(firstStart), openPlayerWindowCount, unassignedPlayers, guideSyncStatus: guideSync.status, originalMissing, originalCandidates, workspace: { ...workspace.snapshot((tabId ? 1 : 0) + panes.length), enrolled: workspace.snapshot().enrolled && Boolean(tabId) }, pendingFeedCreations: Math.max(0, mixed.capacity() - controlledIds().length), feedLimit: CURRENT_MANAGED_FEED_LIMIT, mode: 'extension', connection: observation ? 'connected' : 'waiting',
+    viewingSession: viewingSnapshot(), workerBuild: typeof __YTTV_BUILD__ === 'string' ? __YTTV_BUILD__ : 'source',
     failureDiagnostics: failures.snapshot(), preferencePersistence, guideCacheDiagnostics: guideMetadata.diagnostics,
     guideObservedAt: guide.length ? new Date(Math.max(...guide.map(row => Date.parse(row.observedAt)))).toISOString() : undefined,
     currentConfirmed: Boolean(tabId && confirmedTabs.has(tabId) && observation?.currentChannelId === preferences.currentChannel),
@@ -654,11 +752,22 @@ async function navigate(channelId: string, requestingTabId?: number): Promise<Ac
   } catch { return fail('NAVIGATION_PENDING', 'A page navigation was requested. Wait for its new player observation; a dispatched request is not confirmed playback.'); }
 }
 function targetFor(channelId: string): GuideEntry | undefined { return guideFor(mainTabId).find(entry => entry.channel.id === channelId && entry.available && entry.target); }
+function startingChannel(channelId: string): GuideEntry | undefined {
+  return targetFor(channelId) ?? guideFor(mainTabId).find(entry => entry.channel.id === channelId && freshGuideTune(entry));
+}
+function knownChannel(channelId: string) {
+  return guideFor(mainTabId).find(entry => entry.channel.id === channelId);
+}
 async function requirePane(paneId: string): Promise<Pane | null> {
   const pane = paneId === 'main' ? await mainPane() : panes.find(item => item.id === paneId); if (!pane) return null;
+  const owner = optionalOwner(pane.tabId);
+  if (owner && isNativePrimeOwner(owner)) {
+    const tab = await chrome.tabs.get(pane.tabId).catch(() => undefined);
+    return tab && nativePrimeWindowMatches(owner, tab) ? pane : null;
+  }
   const tab = await lookupOwnedTab(pane.tabId, pane.windowId);
-  if (tab && optionalOwner(pane.tabId) && tab.url !== optionalOwner(pane.tabId)!.ordinaryUrl) return null;
-  if (tab && (optionalOwner(pane.tabId) || isYTTV(tab.url) || pendingWatch(tab) || pane.error && (tab.url === 'about:blank' || isPlayerStart(chrome, tab.url)))) {
+  if (tab && owner && !optionalWindowMatches(owner, tab)) return null;
+  if (tab && (owner || isYTTV(tab.url) || pendingWatch(tab) || pane.error && (tab.url === 'about:blank' || isPlayerStart(chrome, tab.url)))) {
     // Ownership follows the known tab when the owner moves it; detection never moves it back.
     if (pane.windowId !== tab.windowId) { pane.windowId = tab.windowId; await saveControlIdentity(); }
     return pane;
@@ -670,7 +779,9 @@ async function requirePane(paneId: string): Promise<Pane | null> {
   await mixed.closed(pane.tabId);
   panes = panes.filter(item => item.id !== paneId); await saveSessions(); return null;
 }
-const addStarts = new Map<number, { pane: Pane; deadline: number; url: string; identity?: { playerKey: string; documentId?: string } }>();
+const addStarts = new Map<number, { pane: Pane; deadline: number; url: string } & (
+  { channelId: string } | { channelId?: undefined; identity?: PlayerIdentity }
+)>();
 const playbackErrors = new Map<number, { reason: string; playing: boolean }>();
 async function playback(paneId: string, playing: boolean, mutedStart = false, expected = playerIdentities.get(paneId === 'main' ? mainTabId! : panes.find(p => p.id === paneId)?.tabId!)): Promise<ActionResult> {
   const pane = await requirePane(paneId);
@@ -705,18 +816,233 @@ async function startAdded(tabId: number) {
   const start = addStarts.get(tabId); if (!start) return;
   if (start.pane.id === 'main' ? mainTabId !== tabId : !panes.includes(start.pane)) { addStarts.delete(tabId); return; }
   const identity = playerIdentities.get(tabId);
-  if (start.identity && (start.identity.playerKey !== identity?.playerKey || start.identity.documentId !== identity?.documentId)) {
-    addStarts.delete(tabId); playbackErrors.set(tabId, { reason: 'Player changed. Use native Play.', playing: true }); await notify(); return;
+  // Generic Add binds its first player. A selected session can wait for its exact ready channel.
+  if (start.channelId === undefined) {
+    if (start.identity && (start.identity.playerKey !== identity?.playerKey || start.identity.documentId !== identity?.documentId)) {
+      addStarts.delete(tabId); playbackErrors.set(tabId, { reason: 'Player changed. Use native Play.', playing: true }); await notify(); return;
+    }
+    if (identity) start.identity = identity;
   }
-  if (identity) start.identity = identity;
   if (Date.now() >= start.deadline) { addStarts.delete(tabId); playbackErrors.set(tabId, { reason: 'Startup timed out. Use native Play.', playing: true }); await notify(); return; }
   const observed = observations.get(tabId);
   if (!identity?.documentId || observed?.route !== 'watch' || (observed.playback.readyState ?? 0) < 2) return;
+  if (start.channelId) {
+    if (observed.currentChannelId !== start.channelId) return;
+    const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+    if (addStarts.get(tabId) !== start || tab?.url !== start.url || tab.windowId !== start.pane.windowId ||
+      (tab.pendingUrl && tab.pendingUrl !== start.url) || playerIdentities.get(tabId) !== identity || observations.get(tabId) !== observed) return;
+  }
   addStarts.delete(tabId); // Exactly one request, including a refusal.
-  await playback(start.pane.id, true, true);
+  if (start.channelId && observed.playback.playing === true) return;
+  await playback(start.pane.id, true, true, identity);
 }
+const PRIME_ATTENTION = 'In Prime Video, select Watch LIVE or Watch for your event. Finish signing in first if prompted.';
+function viewingOwner(role: 'top' | 'prime') {
+  const record = mixed.snapshot().record;
+  const slot = record?.slots.find(slot => slot.order === (role === 'top' ? 0 : 1));
+  return record?.ownership.find(owner => owner.slotId === slot?.id && owner.tabId === viewingTabs[role] &&
+    (role === 'top' ? owner.service === 'yttv' : owner.service === 'prime-video' && owner.ordinaryUrl === viewingSetup?.primeUrl));
+}
+function viewingPlacementIndex(role: 'top' | 'prime'): 0 | 1 {
+  return (role === 'top') === (viewingNative?.topProvider !== 'primeVideo') ? 0 : 1;
+}
+function viewingSnapshot(): DesktopSnapshot['viewingSession'] {
+  if (!viewingSetup) return;
+  const prime = viewingOwner('prime');
+  const top = viewingOwner('top');
+  return { ...viewingSetup, starting: Boolean(viewingWork), primeSlotId: prime?.slotId, canRetryPrime: Boolean(top || prime),
+    canRetryTop: Boolean(prime && !top),
+    message: viewingMessage ?? (prime ? PRIME_ATTENTION : top ? 'Prime Video is closed or interrupted. Use Retry Prime Video to recover its slot.' : undefined) };
+}
+async function verifiedViewingWindow(owner: MixedOwner) {
+  const tab = await chrome.tabs.get(owner.tabId);
+  if (tab.id !== owner.tabId || tab.windowId !== owner.windowId) return false;
+  const matches = owner.service === 'prime-video' ? optionalWindowMatches(owner, tab) :
+    mainTabId === owner.tabId && isYTTV(tab.url) && (!tab.pendingUrl || isYTTV(tab.pendingUrl));
+  if (!matches) return false;
+  const group = await chrome.tabs.query({ windowId: owner.windowId });
+  return group.length === 1 && group[0].id === owner.tabId;
+}
+async function focusViewingWindow(owner: MixedOwner): Promise<ActionResult> {
+  if (!await verifiedViewingWindow(owner).catch(() => false))
+    return fail(owner.service === 'prime-video' ? 'PRIME_WINDOW_CHANGED' : 'YOUTUBE_TV_WINDOW_CHANGED', 'Window ownership could not be confirmed. Use the native window, or close it before retrying.');
+  await chrome.windows.update(owner.windowId, { focused: true });
+  return ok(owner.service === 'prime-video' ? PRIME_ATTENTION : 'YouTube TV focused. Use its native controls when playback needs attention.');
+}
+async function launchPreparedShow(source: { service: 'yttv'; entry: GuideEntry } | { service: 'prime-video'; url: string }, role?: 'top' | 'prime'): Promise<ActionResult> {
+  const isTop = source.service === 'yttv';
+  // A saved channel can select this muted Live page. Only the fresh, exact control
+  // in the newly owned document can authorize tuning when no watch link is available.
+  const programTitle = role === 'top' ? viewingNative?.programTitle : undefined;
+  const tuneNativeGuide = source.service === 'yttv' && (!source.entry.target || Boolean(programTitle));
+  const url = source.service === 'yttv' ? (tuneNativeGuide ? FIRST_LIVE_URL : source.entry.target?.url) : source.url;
+  if (!url) return fail('TARGET_UNAVAILABLE', 'Refresh the native YouTube TV guide before starting this channel.');
+  if (isTop) {
+    const released = await workspace.releaseClosedOriginal();
+    if (!released.ok) return released;
+  }
+  let operation: string;
+  try { operation = await mixed.reserveLegacy(isTop, role === 'prime' ? 1 : undefined); }
+  catch { return fail('OPENING_INTERRUPTED', 'A slot is still reserved. Resolve the interrupted opening in the remote before trying again.'); }
+  let created: chrome.windows.Window | undefined;
+  let prepared: chrome.tabs.Tab | undefined;
+  let layoutFailure: ActionResult | undefined;
+  const slotId = mixed.snapshot().record!.claims.find(claim => claim.operationId === operation)!.slotId;
+  pendingFeedCreations++;
+  try {
+    created = await chrome.windows.create({ url: playerStartUrl(chrome), type: role ? 'normal' : 'popup', focused: false, width: 780, height: 520 });
+    if (!created) throw Error('WINDOW_UNAVAILABLE');
+    prepared = await readyPlayerWindow(chrome, created);
+    const tabId = prepared.id!, windowId = prepared.windowId;
+    await mixed.bindLegacy(operation, prepared);
+    if ((await setTabMuted(tabId, true, 'start selected show'))?.mutedInfo?.muted !== true) throw Error('MUTE_UNCONFIRMED');
+    const pane: Pane = { id: isTop ? 'main' : `mixed-${slotId}`, tabId, windowId, isMain: isTop,
+      channelId: source.service === 'yttv' ? source.entry.channel.id : 'native-video',
+      channelName: source.service === 'yttv' ? source.entry.channel.name : 'Prime Video', muted: true };
+    if (role) {
+      const placed = await workspace.placeSavedSlot(2, viewingPlacementIndex(role), pane, viewingNative?.layout);
+      if (!placed.ok) { layoutFailure = placed; throw Error('LAYOUT_UNAVAILABLE'); }
+      const next = { ...viewingTabs, [role]: tabId };
+      await chrome.storage.session.set({ [VIEWING_TABS_KEY]: next });
+      viewingTabs = next;
+    }
+    const current = await readyPlayerWindow(chrome, created);
+    if (current.mutedInfo?.muted !== true) throw Error('MUTE_UNCONFIRMED');
+    if (source.service === 'yttv' && !(tuneNativeGuide ? knownChannel(source.entry.channel.id) : targetFor(source.entry.channel.id)?.target?.url === url)) throw Error('TARGET_CHANGED');
+    const updated = await setTabMuted(tabId, true, 'navigate selected show', url);
+    if (updated?.id !== tabId || updated.windowId !== windowId || updated.mutedInfo?.muted !== true) throw Error('NAVIGATION_UNCONFIRMED');
+    if (source.service === 'prime-video') {
+      nativePrimeWindows.set(tabId, { tabId, windowId, url });
+      await saveNativePrimeWindows().catch(() => failures.record('SESSION_WRITE_FAILED'));
+    }
+    const owner = await mixed.finishPrepared(operation, updated, source.service, url);
+    if (isTop) {
+      mainTabId = tabId; mainWasDesignated = true; mainWasCreated = true; activePaneId = 'main'; mainEvent = undefined;
+      if (tuneNativeGuide) {
+        firstStart = { tabId, windowId, deadline: Date.now() + 15_000, selectedChannel: pane.channelId, programTitle };
+        firstStartTimeout();
+      } else {
+        const start = { pane, deadline: Date.now() + 15_000, url, channelId: pane.channelId };
+        addStarts.set(tabId, start);
+        const timer = setTimeout(() => { if (addStarts.get(tabId) === start) void runManaged(() => startAdded(tabId)); }, 15_000);
+        (timer as unknown as { unref?: () => void }).unref?.();
+      }
+      await saveControlIdentity().catch(() => failures.record('SESSION_WRITE_FAILED'));
+      return ok('YouTube TV opened muted; waiting for the selected native player.');
+    }
+    panes.push({ ...pane, service: owner.service, feedNumber: 2 });
+    await readTabAudio(pane.tabId);
+    await saveControlIdentity().catch(() => failures.record('SESSION_WRITE_FAILED'));
+    // Chrome can still be committing the navigation after placement and ownership are saved.
+    // A failed focus check must leave the opened slot intact and keep explicit Focus guarded.
+    const focus = await focusViewingWindow(owner).catch(() => undefined);
+    return focus?.ok ? focus : ok(`Focus the Prime Video window manually if needed. ${PRIME_ATTENTION}`);
+  } catch {
+    // A failed create can still have opened a window. Only release after exact blank cleanup
+    // or affirmative tab absence, and never close a tab that left the preparation page.
+    const tabId = prepared?.id ?? created?.tabs?.[0]?.id;
+    if (tabId !== undefined) {
+      const closed = await (async () => {
+        const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+        if (!tab) return !(await chrome.tabs.query({})).some(candidate => candidate.id === tabId);
+        if (tab.windowId !== created?.id || !isPlayerStart(chrome, tab.url) || tab.pendingUrl && tab.pendingUrl !== tab.url) return false;
+        const group = await chrome.tabs.query({ windowId: tab.windowId });
+        if (group.length !== 1 || group[0].id !== tabId) return false;
+        await chrome.tabs.remove(tabId); return true;
+      })().catch(() => false);
+      if (closed) {
+        await mixed.closed(tabId).catch(() => undefined);
+        await mixed.finishLegacy(operation).catch(() => undefined);
+      }
+    }
+    return layoutFailure ?? fail(isTop ? 'YOUTUBE_TV_OPEN_FAILED' : 'PRIME_OPEN_FAILED', isTop
+      ? 'YouTube TV could not be opened safely. Resolve any interrupted opening before trying again.'
+      : 'Prime Video could not be opened safely. Resolve any interrupted slot, then use Retry Prime Video.');
+  } finally { pendingFeedCreations--; }
+}
+async function resolveSelectedGuide(channelId: string, programTitle?: string) {
+  const requestedAt = Date.now();
+  const eligible = () => {
+    const entry = startingChannel(channelId);
+    return entry && (!programTitle || Date.parse(entry.observedAt) >= requestedAt && currentGuideProgramMatches(entry, programTitle)) ? entry : undefined;
+  };
+  if (!programTitle && eligible()) return eligible();
+  const selected = new Promise<void>(resolve => {
+    checkSelectedGuide = () => { if (eligible()) resolve(); };
+  });
+  try {
+    await syncGuide(true, true).catch(() => failures.record('GUIDE_SYNC_FAILED'));
+    await Promise.race([selected, guideSync.whenFinished()]);
+    return eligible() ?? (programTitle ? undefined : knownChannel(channelId));
+  } finally { checkSelectedGuide = undefined; }
+}
+async function startViewingSetup(setup: ViewingSetup): Promise<ActionResult> {
+  const same = viewingSetup?.channelId === setup.channelId && viewingSetup.primeUrl === setup.primeUrl && viewingSetup.layoutId === setup.layoutId;
+  const desired = same ? viewingNative : undefined;
+  const existing = await chrome.tabs.query({});
+  const live = new Set(existing.map(tab => tab.id));
+  for (const owner of mixed.snapshot().record?.ownership ?? []) if (!live.has(owner.tabId)) await mixed.closed(owner.tabId);
+  if (mainTabId !== undefined && !live.has(mainTabId)) mainTabId = undefined;
+  const top = same ? viewingOwner('top') : undefined;
+  const prime = same ? viewingOwner('prime') : undefined;
+  const allowed = new Set([top?.tabId, prime?.tabId]);
+  const record = mixed.snapshot().record;
+  if (controlledIds().some(tabId => live.has(tabId) && !allowed.has(tabId)) ||
+    record?.ownership.some(owner => !allowed.has(owner.tabId)) ||
+    existing.some(tab => watchNavigationUrl(tab.url ?? '') && !allowed.has(tab.id)))
+    return fail('PLAYERS_OPEN', 'Close the other playback windows first, or continue using their existing controls.');
+  if (record?.claims.some(claim => claim.slotId === record.slots.find(slot => slot.order === 0)?.id && !top ||
+    claim.slotId === record.slots.find(slot => slot.order === 1)?.id && !prime))
+    return fail('OPENING_INTERRUPTED', 'Resolve the interrupted opening shown in the remote before starting again.');
+  const layout = await workspace.savedPlan(2, desired?.layout);
+  if (!layout.ok) return layout;
+  const target = top ? undefined : await resolveSelectedGuide(setup.channelId, desired?.programTitle);
+  if (!top && !target) {
+    return fail('TARGET_UNAVAILABLE', desired?.programTitle ? 'The fresh YouTube TV guide could not confirm the named program is on now. Choose a current program.' : 'The selected channel needs a fresh YouTube TV guide listing. Reload channels and try again.');
+  }
+  if (!same) {
+    try { await chrome.storage.local.set({ [VIEWING_SETUP_KEY]: setup, [NATIVE_VIEWING_KEY]: desired ?? null }); }
+    catch { return fail('SAVE_FAILED', 'The setup could not be saved. Try Start again when local storage is available.'); }
+    viewingSetup = setup;
+    viewingNative = desired;
+  }
+  const first = target ? await launchPreparedShow({ service: 'yttv', entry: target }, 'top') : undefined;
+  const second = prime ? await focusViewingWindow(prime) : await launchPreparedShow({ service: 'prime-video', url: setup.primeUrl }, 'prime');
+  if (first && !first.ok || !second.ok) {
+    const reason = [first && !first.ok ? first.reason : undefined, second.ok ? second.message : second.reason].filter(Boolean).join(' ');
+    return fail(first && !first.ok ? first.code! : second.code!, reason);
+  }
+  return ok(`YouTube TV and Prime Video windows are in the saved layout. ${second.message ?? PRIME_ATTENTION}`);
+}
+async function retryViewingPrime(): Promise<ActionResult> {
+  if (!viewingSetup) return fail('SETUP_UNAVAILABLE', 'Start a saved two-show setup first.');
+  const owner = viewingOwner('prime');
+  const live = new Set((await chrome.tabs.query({})).map(tab => tab.id));
+  if (owner) {
+    if (live.has(owner.tabId)) return focusViewingWindow(owner);
+    await mixed.closed(owner.tabId);
+  }
+  if (!live.has(viewingOwner('top')?.tabId)) return fail('SETUP_UNAVAILABLE', 'Use Start to reopen both saved shows.');
+  const plan = await workspace.savedPlan(2, viewingNative?.layout);
+  if (!plan.ok) return plan;
+  return launchPreparedShow({ service: 'prime-video', url: viewingSetup.primeUrl }, 'prime');
+}
+function runViewingAction(key: string, action: () => Promise<ActionResult>) {
+  if (viewingWork) return viewingWorkKey === key ? viewingWork : Promise.resolve(fail('SESSION_BUSY', 'A different slot operation is still running. Check the session before retrying.'));
+  const operation = runManaged(action).catch(() => fail('SESSION_FAILED', 'The setup could not finish. Check the open windows before retrying.'));
+  viewingWorkKey = key;
+  viewingWork = operation.then(async result => {
+    viewingMessage = result.ok ? undefined : result.reason;
+    viewingWork = undefined;
+    viewingWorkKey = undefined;
+    await notify().catch(() => failures.record('NOTIFY_FAILED'));
+    return result;
+  });
+  return viewingWork;
+}
+
 const FIRST_LIVE_URL = 'https://tv.youtube.com/live';
-let firstStart: { tabId: number; windowId: number; deadline: number; watchUrl?: string } | undefined;
+let firstStart: { tabId: number; windowId: number; deadline: number; watchUrl?: string; selectedChannel?: string; programTitle?: string; scanRequested?: boolean; tuneRequested?: boolean } | undefined;
 let firstStartTimer: ReturnType<typeof setTimeout> | undefined;
 function cancelFirstStart() {
   if (firstStartTimer) clearTimeout(firstStartTimer);
@@ -745,6 +1071,42 @@ async function advanceFirstStart(tabId: number) {
   }
   const tab = await chrome.tabs.get(tabId).catch(() => undefined);
   if (!tab || mainTabId !== tabId || tab.windowId !== start.windowId || tab.mutedInfo?.muted !== true) { cancelFirstStart(); await notify(); return; }
+  if (start.selectedChannel) {
+    const observation = observations.get(tabId);
+    if (start.tuneRequested) {
+      const url = watchNavigationUrl(tab.url ?? '');
+      if (!url || tab.pendingUrl && tab.pendingUrl !== tab.url || observation?.route !== 'watch' || observation.currentChannelId !== start.selectedChannel ||
+        !playerIdentities.get(tabId)?.documentId) return;
+      const pane = await mainPane();
+      if (!pane || firstStart !== start) return;
+      const deadline = start.deadline;
+      cancelFirstStart();
+      addStarts.set(tabId, { pane, deadline, url, channelId: start.selectedChannel });
+      await startAdded(tabId); return;
+    }
+    if (tab.url !== FIRST_LIVE_URL || tab.pendingUrl && tab.pendingUrl !== tab.url || observation?.route !== 'guide') return;
+    const selected = observation.guide.find(row => row.channel.id === start.selectedChannel && (freshGuideTune(row) || freshLiveTarget(row)) &&
+      (!start.programTitle || currentGuideProgramMatches(row, start.programTitle)));
+    if (selected?.target) {
+      // The owned guide may expose an ordinary link even when discovery found a native-only control.
+      const pane: Pane = { id: 'main', isMain: true, tabId, windowId: start.windowId, channelId: selected.channel.id, channelName: selected.channel.name, muted: true };
+      firstStart = { ...start, selectedChannel: undefined, watchUrl: selected.target.url, deadline: Date.now() + 15_000 };
+      addStarts.set(tabId, { pane, deadline: firstStart.deadline, url: selected.target.url, channelId: selected.channel.id });
+      firstStartTimeout(); await setTabMuted(tabId, true, 'start selected channel', selected.target.url); return;
+    }
+    if (selected) {
+      start.tuneRequested = true;
+      const result = await chrome.tabs.sendMessage(tabId, envelope({ type: 'TUNE_LIVE_CHANNEL', channelId: start.selectedChannel, ...(start.programTitle ? { programTitle: start.programTitle } : {}) }), { frameId: 0 }).catch(() => undefined);
+      if (result?.ok === false && firstStart === start) {
+        playbackErrors.set(tabId, { reason: 'The selected action changed in the Live guide. Choose the channel in the YouTube TV window.', playing: true });
+        cancelFirstStart(); await notify();
+      }
+    } else if (!start.scanRequested && observation.guide.length) {
+      start.scanRequested = true;
+      void chrome.tabs.sendMessage(tabId, envelope({ type: 'SCAN_LIVE_GUIDE', channelId: start.selectedChannel }), { frameId: 0 }).catch(() => undefined);
+    }
+    return;
+  }
   if (start.watchUrl) {
     if (tab.url !== start.watchUrl && tab.pendingUrl !== start.watchUrl && tab.url !== FIRST_LIVE_URL) { cancelFirstStart(); await notify(); return; }
     if (!addStarts.has(tabId)) { cancelFirstStart(); await notify(); }
@@ -835,10 +1197,16 @@ async function newShow(): Promise<ActionResult> {
 async function createPane(channelId: string, currentContent?: GuideEntry, sourceCurrent?: () => Promise<boolean>): Promise<ActionResult> {
   if (!validId(channelId)) return fail('INVALID_INPUT', 'A valid channel identifier is required.');
   await chooseTab();
-  const entry = currentContent ?? targetFor(channelId); if (!entry?.target) return fail('TARGET_UNAVAILABLE', 'Refresh the native Live guide; this target is unavailable or stale.');
+  const entry = currentContent ?? (mainTabId ? targetFor(channelId) : startingChannel(channelId) ?? knownChannel(channelId));
+  if (!entry) return fail('TARGET_UNAVAILABLE', 'Refresh the native Live guide; this target is unavailable or stale.');
   for (const pane of [...panes]) await requirePane(pane.id);
   if (panes.some(p => p.error)) return fail('WINDOW_CLEANUP_FAILED', 'Close the failed added window before creating another feed.');
+  if (!mainTabId && !panes.length && !currentContent) {
+    const result = await launchPreparedShow({ service: 'yttv', entry });
+    await notify(); return result;
+  }
   if (!mainTabId) return fail('MAIN_UNAVAILABLE', 'Select the original player explicitly before adding feeds.');
+  if (!entry.target) return fail('TARGET_UNAVAILABLE', 'Choose a channel with a direct watch link, or use the native Live guide.');
   // runManaged reserves pending creations by serializing the capacity check through completion/cleanup.
   if (!canAddManagedFeed(mixed.capacity())) return fail('SESSION_BOUND', 'Four total managed feeds are the software limit. Close an added feed first; account playback allowance is separate.');
   if (workspace.snapshot(mixed.capacity() + 1).layout !== 'auto') {
@@ -919,9 +1287,9 @@ async function duplicatePane(paneId: string): Promise<ActionResult> {
     });
 }
 async function replacePane(paneId: string, channelId: string): Promise<ActionResult> {
-  if (mixed.blocked()) return fail('PLAYERS_PENDING', 'Cancel or finish the queued launch before changing channels.');
   const pane = await requirePane(paneId); if (pane && optionalOwner(pane.tabId)) return fail('USE_QUEUE', 'Use the queue destination to replace this YouTube video.'); const entry = targetFor(channelId);
   if (!pane || !entry?.target) return fail('TARGET_UNAVAILABLE', 'The pane or fresh channel target is unavailable.');
+  if (mixed.channelChangeBlocked(pane.tabId)) return fail('PLAYERS_PENDING', 'Finish the pending operation for this show before changing channels.');
   addStarts.delete(pane.tabId); playbackErrors.delete(pane.tabId);
   await retainNavigationAudio(pane.tabId);
   await muteSource(pane.tabId, 'replace feed isolation');
@@ -979,6 +1347,8 @@ async function restoreLayout(): Promise<ActionResult> {
 async function removePane(paneId: string): Promise<ActionResult> {
   if (paneId === 'main') return fail('MAIN_PRESERVED', 'The designated main player stays open.');
   const pane = await requirePane(paneId); if (!pane) return fail('PANE_UNAVAILABLE', 'This managed window was already closed.');
+  const owner = optionalOwner(pane.tabId);
+  if (owner && isNativePrimeOwner(owner)) return fail('NATIVE_CLOSE_REQUIRED', 'Close this Prime Video window in Chrome. Its queued link will be kept.');
   await muteSource(pane.tabId, 'close added feed'); if (audioFocusId === paneId) audioFocusId = undefined;
   addStarts.delete(pane.tabId); playbackErrors.delete(pane.tabId);
   mixed.revoke(pane.tabId); requestedClosures.add(pane.tabId);
@@ -993,6 +1363,8 @@ async function syncWorkspaceExpansion(result: ActionResult) {
   return result;
 }
 async function reflowWorkspace() {
+  if (controlledIds().length && controlledIds().every(id => id === viewingTabs.top || id === viewingTabs.prime))
+    return ok('Saved two-show slot positions preserved.');
   const result = await workspace.reflow();
   return workspace.snapshot().enrolled ? syncWorkspaceExpansion(result) : result;
 }
@@ -1070,6 +1442,14 @@ async function handle(command: Command, sender: chrome.runtime.MessageSender): P
       (['REPLACE_PROGRAM', 'REPLACE_PANE', 'SELECT_PANE'].includes(command.type) && 'paneId' in command && command.paneId === 'main') ||
       (command.type === 'NATIVE_VOLUME_INPUT' && sender.tab?.id === firstStart.tabId))) cancelFirstStart();
   switch (command.type) {
+    case 'START_SESSION':
+    case 'RETRY_SESSION_PRIME': {
+      if (!await workspace.isRemoteSender(sender)) return fail('INVALID_SENDER', 'Start this setup from the current TV Remote.');
+      if (!managedSessionReadable || mixed.unavailable() || !viewingSetupReadable) return fail('STORAGE_UNAVAILABLE', 'Saved setup or player ownership is unavailable. Use native controls.');
+      if (command.type === 'RETRY_SESSION_PRIME') return runViewingAction('retry-prime', retryViewingPrime);
+      const setup = sanitizeViewingSetup(command);
+      return setup ? runViewingAction(JSON.stringify(setup), () => startViewingSetup(setup)) : fail('INVALID_SETUP', 'Choose a YouTube TV channel, a saved two-show layout and a plain Prime Video detail link.');
+    }
     case 'AUTO_CONNECT': {
       if (!extensionSender || sender.url !== chrome.runtime.getURL('remote.html')) return fail('INVALID_SENDER', 'Automatic connection belongs to the remote.');
       if (!autoConnectPending) {
@@ -1387,7 +1767,11 @@ function handleProviderMessage(message: any, sender: chrome.runtime.MessageSende
 chrome.permissions?.onRemoved?.addListener(() => {
   void Promise.all([['youtube', youtube], ['prime-video', primeVideo], ['netflix', netflix]].map(async ([service, raw]) => {
     const connection = raw as typeof youtube;
-    if (!await connection.permitted()) { mixed.revokeService(service as string); for (const o of mixed.snapshot().record?.ownership ?? []) if (o.service === service) { connection.revoke(o.tabId); mixed.revoke(o.tabId); } }
+    if (!await connection.permitted()) {
+      const needsPermission = (url: string) => service !== 'prime-video' || !amazonPrimeVideoContent(url);
+      mixed.revokeService(service as string, needsPermission);
+      for (const o of mixed.snapshot().record?.ownership ?? []) if (o.service === service && needsPermission(o.ordinaryUrl) && !isNativePrimeOwner(o)) { connection.revoke(o.tabId); mixed.revoke(o.tabId); }
+    }
   })).then(notify).catch(() => undefined);
 });
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1407,6 +1791,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return true;
 });
 chrome.tabs.onRemoved.addListener(tabId => {
+  if (nativePrimeWindows.delete(tabId)) void saveNativePrimeWindows().catch(() => failures.record('SESSION_WRITE_FAILED'));
   forgetProviders(tabId); mixed.revoke(tabId);
   if (guideSync.owns(tabId)) { guideSync.removed(tabId); return; }
   if (firstStart?.tabId === tabId) cancelFirstStart();
@@ -1433,7 +1818,8 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   if (change.status === 'complete' && optionalOwner(tabId)?.ordinaryUrl === tab.url && !providerFor(tabId).get(tabId)) void init.then(() => runManaged(() => connectProviderOwner(tabId))).catch(() => undefined);
   if (change.status === 'complete' && controlledIds().includes(tabId)) void syncGuide().catch(() => failures.record('GUIDE_SYNC_FAILED'));
   if (change.url && controlledIds().includes(tabId)) void init.then(() => runManaged(() => saveControlIdentity())).catch(() => failures.record('SESSION_WRITE_FAILED'));
-  if (change.url && firstStart?.tabId === tabId && change.url !== FIRST_LIVE_URL && change.url !== firstStart.watchUrl) cancelFirstStart();
+  if (change.url && firstStart?.tabId === tabId && change.url !== FIRST_LIVE_URL && change.url !== firstStart.watchUrl &&
+    !(firstStart.tuneRequested && watchNavigationUrl(change.url))) cancelFirstStart();
   if (change.url) { forgetProviders(tabId); mixed.revoke(tabId, change.url); playingSeen.delete(tabId); if (addStarts.get(tabId)?.url !== change.url) addStarts.delete(tabId); playbackErrors.delete(tabId); invalidateVolume(tabId); playerIdentities.delete(tabId); observations.delete(tabId); confirmedTabs.delete(tabId); }
   if (change.status === 'complete' && isYTTV(tab.url) && !guideSync.owns(tabId)) void notify();
   if (isYTTV(tab.url) && controlledIds().includes(tabId) && panes.length && audioFocusId && !handoffRunning && sourceId(tabId) !== audioFocusId && change.mutedInfo?.muted === false)

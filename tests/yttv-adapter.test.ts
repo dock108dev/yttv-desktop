@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Window } from 'happy-dom';
-import { createDOMAdapter, navigationUrl, parseGuide, stableChannelId } from '../packages/yttv-adapter/src/index';
+import { activateNativeGuideChannel, createDOMAdapter, navigationUrl, parseGuide, scanLiveGuide, stableChannelId } from '../packages/yttv-adapter/src/index';
 
 test('only normal observed YouTube TV navigation is accepted', () => {
   assert.equal(navigationUrl('/watch?v=abc&vp=guide&vpp=page'), 'https://tv.youtube.com/watch?v=abc&vp=guide&vpp=page');
@@ -75,6 +75,128 @@ test('guide links for the same program accept different navigation context but r
     }
   } finally { window.happyDOM.abort(); }
 });
+
+function virtualGuide(channelNames: string[]) {
+  const window = fixtureWindow();
+  window.location.href = 'https://tv.youtube.com/live#yttv-guide-sync=synthetic';
+  const document = window.document as unknown as Document;
+  document.body.innerHTML = '<div id="id-bottom-main-content" style="overflow-y:auto"></div>';
+  const viewport = document.querySelector<HTMLElement>('#id-bottom-main-content')!;
+  const viewHeight = 494;
+  const rowStride = 142;
+  const scrollEnd = channelNames.length * rowStride - viewHeight;
+  const scrollPositions: number[] = [];
+  let scrollTop = 0;
+  let clicks = 0;
+  viewport.addEventListener('click', event => { clicks++; event.preventDefault(); });
+  viewport.getBoundingClientRect = () => new window.DOMRect(0, 0, 780, viewHeight);
+  Object.defineProperties(viewport, {
+    clientHeight: { value: viewHeight },
+    scrollHeight: { value: channelNames.length * rowStride },
+    scrollTop: {
+      get: () => scrollTop,
+      set: (value: number) => {
+        scrollTop = Math.min(scrollEnd, Math.max(0, value));
+        scrollPositions.push(scrollTop);
+      },
+    },
+  });
+  function renderViewport() {
+    const first = Math.floor(scrollTop / rowStride);
+    const end = Math.ceil((scrollTop + viewHeight) / rowStride);
+    viewport.innerHTML = channelNames.slice(first, end).map((name, offset) => {
+      // The installed ESPN2 row exposed the native Watch control, but both hrefs were `live`.
+      const href = name === 'ESPN2' ? 'live' : `/watch?v=fixture-${first + offset}`;
+      return `<div style="height:142px"><ytu-epg-row style="height:132px">
+        <ytu-endpoint class="network"><a>${name}</a></ytu-endpoint>
+        <ytu-endpoint class="tenx-thumb" aria-label="Watch ${name}"><a href="${href}"></a></ytu-endpoint>
+        <div class="airings"><a href="${href}">Current Show</a></div>
+      </ytu-epg-row></div>`;
+    }).join('');
+    for (const [offset, row] of [...viewport.querySelectorAll('ytu-epg-row')].entries()) {
+      row.getBoundingClientRect = () => new window.DOMRect(0, (first + offset) * rowStride - scrollTop, 780, 132);
+    }
+  }
+  renderViewport();
+  return { window, document, scrollPositions, scrollEnd, clicks: () => clicks, settle: async () => {
+    await Promise.resolve();
+    renderViewport();
+  } };
+}
+
+test('guide scanning finds the offscreen native ESPN2 control and stops without following a placeholder link', async () => {
+  const channelNames = Array.from({ length: 48 }, (_, index) => index === 29 ? 'ESPN2' : `Channel ${index + 1}`);
+  const fixture = virtualGuide(channelNames);
+  try {
+    assert.equal(parseGuide(fixture.document).length, 4);
+    assert(!parseGuide(fixture.document).some(entry => entry.channel.name === 'ESPN2'));
+    let found: ReturnType<typeof parseGuide>[number] | undefined;
+    await scanLiveGuide(fixture.document, () => {
+      found = parseGuide(fixture.document).find(entry => entry.channel.id === 'yttv:espn2');
+      return Boolean(found);
+    }, { settle: fixture.settle });
+    assert.equal(found?.channel.name, 'ESPN2');
+    assert.equal(found?.target, null, 'a native placeholder provides no ordinary watch URL');
+    assert.equal(found?.nativeTune, true, 'both placeholders and the current labeled row offer an exact native action');
+    assert(fixture.scrollPositions.some(top => top > 0), 'search left the initial viewport');
+    assert(fixture.scrollPositions.every(top => top < fixture.scrollEnd), 'completed as soon as inspect matched');
+    assert.equal(fixture.clicks(), 0);
+  } finally { await fixture.window.happyDOM.abort(); }
+});
+
+test('guide scanning visits every virtualized row through the native end and leaves an aborted guide untouched', async () => {
+  const channelNames = Array.from({ length: 13 }, (_, index) => `Channel ${index + 1}`);
+  const fixture = virtualGuide(channelNames);
+  try {
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await scanLiveGuide(fixture.document, () => assert.fail('Aborted scan inspected a viewport'), { signal: cancelled.signal, settle: fixture.settle });
+    assert.equal(fixture.scrollPositions.length, 0);
+
+    const known = new Set<string>();
+    await scanLiveGuide(fixture.document, () => {
+      for (const entry of parseGuide(fixture.document)) known.add(entry.channel.name);
+      return false;
+    }, { settle: fixture.settle });
+    assert.deepEqual([...known], channelNames);
+    assert(fixture.scrollPositions.includes(fixture.scrollEnd), 'reached the native scroll extent');
+    assert.equal(fixture.clicks(), 0);
+  } finally { await fixture.window.happyDOM.abort(); }
+});
+
+test('native guide tuning invokes one unique enabled Watch control with exact placeholder evidence', async () => {
+  const fixture = virtualGuide(['ESPN2', 'ESPN', 'Local ABC', 'Local CBS']);
+  try {
+    const endpoint = fixture.document.querySelector<HTMLElement>('ytu-endpoint[aria-label="Watch ESPN2"]')!;
+    const control = endpoint.querySelector('a')!;
+    control.getBoundingClientRect = () => new fixture.window.DOMRect(0, 0, 100, 32);
+    const current = endpoint.closest('ytu-epg-row')!.querySelector('.airings a')!;
+
+    assert.equal(activateNativeGuideChannel(fixture.document, 'yttv:unlisted'), false);
+    const duplicate = endpoint.cloneNode(true);
+    endpoint.after(duplicate);
+    assert.equal(activateNativeGuideChannel(fixture.document, 'yttv:espn2'), false, 'ambiguous native labels cannot choose between controls');
+    duplicate.parentNode?.removeChild(duplicate);
+
+    endpoint.setAttribute('aria-disabled', 'true');
+    assert.equal(activateNativeGuideChannel(fixture.document, 'yttv:espn2'), false);
+    endpoint.removeAttribute('aria-disabled');
+    control.setAttribute('aria-disabled', 'true');
+    assert.equal(activateNativeGuideChannel(fixture.document, 'yttv:espn2'), false);
+    control.removeAttribute('aria-disabled');
+
+    current.setAttribute('href', '/watch?v=other');
+    assert.equal(activateNativeGuideChannel(fixture.document, 'yttv:espn2'), false, 'both branches need the observed literal native marker');
+    current.setAttribute('href', 'live');
+    fixture.window.location.href = 'https://tv.youtube.com/watch?v=other';
+    assert.equal(activateNativeGuideChannel(fixture.document, 'yttv:espn2'), false, 'a watch page cannot reuse hidden guide controls');
+    fixture.window.location.href = 'https://tv.youtube.com/live';
+    assert.equal(fixture.clicks(), 0);
+    assert.equal(activateNativeGuideChannel(fixture.document, 'yttv:espn2'), true);
+    assert.equal(fixture.clicks(), 1);
+  } finally { await fixture.window.happyDOM.abort(); }
+});
+
 test('unknown channel dispatch fails explicitly without navigation', async () => {
   const window = fixtureWindow(); const adapter = createDOMAdapter(window.document as unknown as Document);
   adapter.getObservation(); const result = await adapter.navigateToChannel('yttv:unknown');

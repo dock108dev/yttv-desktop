@@ -25,6 +25,20 @@ REQUIRED = {
     'source': ('report-contract', 'typecheck', 'tests', 'build-permissions', 'docs', 'scripts', 'fresh-build'),
     'security': ('actionlint', 'dependencies', 'secrets'),
 }
+CHECK_PURPOSE = {
+    'report-contract': ('CI evidence and final status', 'Missing or failed evidence must fail the reporting gate.'),
+    'typecheck': ('TypeScript contracts', 'Mismatched app and package interfaces can break playback setup.'),
+    'tests': ('Extension behavior and recovery (synthetic)', 'Queue, window ownership and recovery should preserve the saved session.'),
+    'build-permissions': ('Chrome compilation and permission policy', 'Invalid bundles or widened privileges can make the extension unsafe to load.'),
+    'docs': ('Repository documentation', 'Broken links and inconsistent documented controls misdirect local development.'),
+    'scripts': ('Script syntax', 'Invalid runner and build scripts fail before their work starts.'),
+    'fresh-build': ('Clean extension build and fixture preview', 'A fresh checkout must ship its assets and serve the offline preview.'),
+    'actionlint': ('Workflow syntax and expressions', 'Invalid workflows can prevent repository checks from running.'),
+    'dependencies': ('npm lockfile advisory scan', 'Known high and critical dependency findings fail the workflow.'),
+    'secrets': ('Redacted deliverable secret scan', 'Credentials in deliverable files must be caught before sharing source.'),
+    'job-execution': ('Runner completion', 'Interrupted or missing work cannot count as passing.'),
+    'report-validation': ('Required diagnostic reports', 'Missing or inconsistent reports cannot count as passing.'),
+}
 
 
 def junit(path, expected_files=None):
@@ -132,16 +146,38 @@ def input_identity():
     return digest.hexdigest()
 
 
+def check_script_syntax(root):
+    for path in sorted(root.glob('scripts/*.mjs')):
+        subprocess.run(['node', '--check', str(path)], check=True, timeout=10)
+    for path in sorted(root.glob('scripts/**/*.py')):
+        compile(path.read_text(), str(path), 'exec')
+    for path in sorted(root.glob('scripts/**/*.sh')):
+        subprocess.run(['bash', '-n', str(path)], check=True, timeout=10)
+
+
 def summary(report):
     identity = report['identity']
-    rows = ['## YTTV ' + escaped(report['mode']) + ' — ' + report['result'], '',
+    rows = ['## YTTV ' + escaped(report['mode']) + ' — ' + report['result'], '', '### What was tested and why it matters', '',
+            '| Behavior checked | Actual result | Why it matters | Evidence |', '| --- | --- | --- | --- |']
+    for check in report['checks']:
+        name = check['name']
+        behavior, purpose = CHECK_PURPOSE[name]
+        outcome = check['result']
+        if name == 'tests' and outcome == 'PASS' and report['tests']['skipped']:
+            outcome += f" ({report['tests']['skipped']} skipped)"
+        detail = f"{name}, {check['seconds']:.2f}s"
+        if check.get('detail'):
+            detail += f". {check['detail']}"
+        rows.append(f"| {escaped(behavior)} | {escaped(outcome)} | {escaped(purpose)} | {escaped(detail)} |")
+    limits = ('Source checks use synthetic fixtures. Hosted checks do not compile the Swift app or verify installed Chrome, '
+              'protected playback, account access, or physical monitor placement.' if report['mode'] == 'source' else
+              'The advisory scan covers the current npm lockfile. The secret scan covers deliverable files. '
+              'Ignored local files and Git history are outside the scan.')
+    rows += ['', '**Gaps and limits.** ' + limits, '', '### Tested inputs and measurements', '',
             f"Tested SHA: `{escaped(identity['sha'])}`; event: {escaped(identity['event'])}; ref: {escaped(identity['ref'])}",
             f"PR head: `{escaped(identity['pr_head'])}`; platform: {escaped(report['platform'])}; Node: {escaped(report['node'])}; Python: {escaped(report['python'])}",
             f"Repository input SHA-256: `{identity['inputs_sha256']}`; tools: {escaped(report['tools'])}",
-            f"Run: {escaped(identity['run_url'])}; elapsed checks: {report['seconds']:.2f}s", '',
-            '| Check | Outcome | Seconds | Detail |', '| --- | --- | ---: | --- |']
-    for check in report['checks']:
-        rows.append(f"| {escaped(check['name'])} | {check['result']} | {check['seconds']:.2f} | {escaped(check.get('detail', ''))} |")
+            f"Run: {escaped(identity['run_url'])}; elapsed checks: {report['seconds']:.2f}s"]
     for key in ('tests', 'report_contract_tests', 'coverage', 'dependencies', 'secrets'):
         if report.get(key) is not None:
             rows.extend(['', f"{key}: {escaped(json.dumps(report[key]))}"])
@@ -219,12 +255,7 @@ def run(mode, output):
         check('tests', ['node', 'scripts/test.mjs', '--reports-dir', str(output)], validate=test_reports, timeout=300)
         check('build-permissions', ['npm', 'run', 'build', '--', '--check'])
         check('docs', ['npm', 'run', 'docs:check', '--', '--repository-only'])
-        def syntax():
-            for path in sorted(ROOT.glob('scripts/*.mjs')):
-                subprocess.run(['node', '--check', str(path)], check=True, timeout=10)
-            for path in sorted(ROOT.glob('scripts/**/*.py')):
-                compile(path.read_text(), str(path), 'exec')
-        check('scripts', validate=syntax)
+        check('scripts', validate=lambda: check_script_syntax(ROOT))
         check('fresh-build', [sys.executable, str(ROOT / 'scripts/ci/fresh_build.py'), str(output / 'bundle.json')],
               validate=lambda: report.update(bundle=bundle(output / 'bundle.json')), timeout=240)
     else:

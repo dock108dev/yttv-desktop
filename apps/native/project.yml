@@ -1,0 +1,56 @@
+name: TVRemote
+options:
+  minimumXcodeGenVersion: 2.42.0
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+packages:
+  TVRemote:
+    path: .
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: NO
+    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.1.0"
+targets:
+  TVRemoteMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - Sources/TVRemoteMacApp
+    dependencies:
+      - package: TVRemote
+        product: TVRemoteMac
+    settings:
+      base:
+        PRODUCT_NAME: TV Remote
+        PRODUCT_BUNDLE_IDENTIFIER: local.yttvdesktop.tvremote.mac
+        INFOPLIST_FILE: Config/Mac-Info.plist
+        CODE_SIGN_STYLE: Automatic
+  TVRemotePhone:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - Sources/TVRemotePhoneApp
+    dependencies:
+      - package: TVRemote
+        product: TVRemotePhone
+    settings:
+      base:
+        PRODUCT_NAME: TV Remote
+        PRODUCT_BUNDLE_IDENTIFIER: local.yttvdesktop.tvremote.phone
+        INFOPLIST_FILE: Config/Phone-Info.plist
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1,2"
+schemes:
+  TVRemoteMac:
+    build:
+      targets:
+        TVRemoteMac: all
+  TVRemotePhone:
+    build:
+      targets:
+        TVRemotePhone: all

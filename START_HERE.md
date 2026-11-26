@@ -1,12 +1,14 @@
-# Using the Chrome client
+# Using the legacy Chrome extension
 
-Install or update the extension as described in [development](docs/DEVELOPMENT.md). Click the extension toolbar icon. Existing YouTube TV players connect automatically when the remote opens or detects a newly loaded player. Otherwise press **New show**.
+For a two-window setup managed by the standalone Mac app, see the [Mac quickstart](apps/native/README.md#mac).
+
+Install or update the extension as described in [development](docs/DEVELOPMENT.md). Click the extension toolbar icon. Existing YouTube TV players connect automatically when the remote opens or detects a newly loaded player. With no players open, use **Pick a channel** for a specific channel or **New show** for the default channel.
 
 ## Windows and placement
 
 **New show** opens a new player and starts your last channel when available, otherwise the first available live channel. With no player open, it first loads YouTube TV's Live page to find a channel. If sign-in is needed, finish it in that window and press **New show** again. Further presses add shows up to four.
 
-**Pick a channel** opens a searchable channel/program picker. Native listings load automatically through a short-lived inactive, muted Live tab; this helper is not a managed player. Channel changes and loading also work when the original window has closed. Use **Reload channels** in the picker to retry immediately if listings are missing or out of date. **Add current content** can duplicate an owned player's current watch page when other listings are unavailable; playback position may differ. Existing windows can still be chosen or connected.
+**Pick a channel** opens a searchable channel/program picker. A short-lived, muted Live tab loads listings outside the managed player slots, including channels below the initial viewport. With no players open, select a current channel. The remote uses the current watch link when YouTube TV supplies one. It can also open Live in the new window and use the matching native Watch control. Use **Reload channels** if listings are missing. **Add current content** can duplicate an owned player's current watch page. Playback position may differ. Existing windows can still be chosen or connected.
 
 The limit is four total managed players, including the original and pending creation. Account concurrency is separate. Each card offers Play/Pause, audio, volume, Change channel, Focus, Expand/Restore and Remove (Return for the original).
 
@@ -25,9 +27,19 @@ To choose a different area, press **Set TV area**. You can plan positions before
 3. Press **Draw on monitor**. A full-size drawing window opens on that screen. Draw one TV area for a preset, or one box for each show in a custom layout. You can fine-tune the numbers and copy the coordinates there. Use **Move controls to bottom/top** when the panel covers the place you want to draw; it fades during a drag. This is a monitor-sized canvas rather than a see-through desktop overlay.
 4. Press **Save layout**. Use **New show**, **Pick a channel** or Connect to fill any remaining show slots. Changing the show count in setup plans the layout; it does not create extra players. A saved plan remains available when no shows are open. Saving a plan for a different show count leaves the current windows in place. Saving during first-show startup waits for you to arrange after startup finishes.
 
-For presets, the small preview and precise fields remain available as an alternative. The last monitor, TV area, layout style and custom positions are remembered separately for one, two, three and four shows, including after reopening the remote or restarting Chrome. Counts without custom positions use Best fit until you draw them.
+For two windows on the upper right of a monitor, choose **2 shows** and **Stacked**. After choosing the monitor, open **Use small preview instead**, press **Use whole screen** to load its coordinates, then open **Fine-tune position**. Move the left edge halfway across, halve the width, and enter the height you want. Leave the top at the monitor's work-area edge. The fields use Chrome's logical desktop coordinates. If you are measuring the bottom edge from the full screen's top, subtract any menu-bar inset from that distance to get the height. Press **Save layout**. Show 1 goes above show 2.
+
+The last monitor, TV area, layout style and custom positions are remembered separately for one, two, three and four shows, including after reopening the remote or restarting Chrome. Counts without custom positions use Best fit until you draw them.
 
 Press **Arrange shows** to apply the last saved setup for the current number of connected shows directly, even if the original window has closed. With three connected shows, this restores the three-show setup without reopening the editor. Older saved areas remain a fallback for counts that have not been saved separately. **Channel** changes a show without moving it to another slot; the replacement starts muted. The original player is show 1. With an enrolled workspace or an explicit saved layout, Expand fills the saved TV area (the bounding area of your custom positions); Restore returns the windows to their prior positions. With Best fit and no enrolled workspace, an added player's Expand/Restore uses native maximize/restore, while the original asks you to start the workspace first. A second player sharing a window with unrelated tabs needs its own Chrome window before arranging.
+
+## Start a saved two-show setup
+
+With both player windows closed, open **Two-show session** in the TV Remote. Use **Choose channel** to select the YouTube TV feed for show 1. Paste a plain Amazon Prime Video detail link for show 2, select the existing two-show layout under **Saved layout**, and press **Start**. In a stacked layout, show 1 is above show 2. The remote remembers the channel, link and layout for next time.
+
+The remote places each owned window in its assigned rectangle as it opens. YouTube TV gets a native Play request once the selected channel is ready. The Prime window counts toward the four-show limit while it waits for you. Use **Focus Prime Video**, finish sign-in there if prompted, and select **Watch** or **Watch Live**. Prime playback and any audio changes are yours to make in the native window.
+
+Use **Focus Prime Video** while the verified Prime window is open. If Prime closes while YouTube TV remains open, **Retry Prime Video** opens only show 2 once closure is confirmed. **Retry YouTube TV** restores show 1 if Prime survives. The other show keeps its position and audio. If the remote reports an uncertain opening, follow the interrupted-window instructions before retrying. Close and reopen the remote to get back to the same setup and its surviving windows.
 
 ## Manual video queue
 
@@ -73,13 +85,15 @@ Ads, buffering and unknown identity do not consume queued intent. Live watch con
 
 If access is denied or removed, queued links and uncertain windows remain counted. Enable access and explicitly retry or Connect; nothing reopens automatically. Local fixtures do not establish visible playback, heard audio, account entitlement or actual mixed concurrency.
 
-## Prime Video — attention support only
+## Prime Video windows
 
-Choose **Enable Prime Video**, add a canonical `https://www.primevideo.com/detail/TITLE_ID` link, and select **Play next**. The remote opens the detail reference in a browser-muted native window using one of the four shared slots. The queue item remains pending. Use **Focus slot** to finish sign-in, profile/episode selection, or entitlement decisions yourself in Prime Video. Redirects to Amazon or any other origin stop remote integration; native focus remains available.
+For a stacked pair with YouTube TV, use [the saved two-show setup](#start-a-saved-two-show-setup). To open Prime separately, choose **Prime Video** in **Videos & services → Add video** and paste a plain `https://www.amazon.com/gp/video/detail/TITLE_ID` link. Press **Add to queue**, choose an empty slot under **Play next in**, then press **Open Prime Video**. Amazon links open without granting the extension access to amazon.com.
+
+For a plain `https://www.primevideo.com/detail/TITLE_ID` link, choose **Enable Prime Video** before selecting **Play next**. The window uses one of the four shared slots. Both link types open browser-muted and keep their items pending in the queue. Use **Focus slot** to finish sign-in or choose **Watch** in Prime Video. To hear Prime Video, unmute its tab in Chrome and adjust sound in the native player.
 
 This build cannot verify Prime main-content identity, readiness, Play/Pause, native mute/volume or completion. It never treats a visible video, trailer, title ID or arbitrary episode as the queued main content. **Connect** explains this limitation without adopting a player. No confirmation button can override missing evidence. Native sound remains user-operated; the remote refuses shared audio enable while Prime native mute cannot be verified.
 
-Replacement into Prime reuses the selected tab and preserves its real Return lineage. Replacement out of Prime, including Retry, is refused because the selected native volume cannot be read reliably. Close the native window before reusing that slot. Cancellation retains any resource whose cleanup fails. Existing native focus remains available. Placement that needs original-player continuity/readback may also be refused; no unknown audio state is treated as preserved. Nothing advances automatically.
+Queue replacement into Prime reuses the selected tab and preserves its Return lineage. For queue replacement out of Prime, close the native window before reusing that slot because the remote cannot reliably read its native volume. The two-show setup provides a focus action for a surviving Prime window. Cancellation retains any resource whose cleanup fails. **Arrange shows** moves the Amazon window while preserving its audio settings. Placement that requires moving an original tab between windows still depends on player continuity readback. Nothing advances automatically.
 
 ## Netflix — attention support only
 

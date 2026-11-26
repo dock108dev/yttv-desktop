@@ -5,8 +5,15 @@ import { Window } from 'happy-dom';
 import { resolve } from 'node:path';
 import { areaIntent } from '../packages/quadbox/src/geometry';
 import { createDemoBridge } from '../packages/ui/src/demo';
+import type { DesktopSnapshot } from '../packages/ui/src/types';
+import type { GuideEntry } from '../packages/core/src/index';
 const bundle = build({ stdin: { contents: "export { mountRemote } from './apps/chrome-extension/src/remote.tsx'; export { act } from 'react';", resolveDir: resolve(process.cwd()), loader: 'tsx' }, bundle: true, write: false, format: 'iife', globalName: 'RemoteUI', platform: 'browser', loader: { '.css': 'empty' }, define: { 'process.env.NODE_ENV': '"development"' } });
-test('New show is available from an empty remote and reflects startup and the four-show limit', async () => {
+function espn2Guide(): GuideEntry {
+  const now = new Date().toISOString();
+  return { channel: { id: 'yttv:espn2', name: 'ESPN2' }, observedAt: now, available: true, evidenceClass: 'LIVE',
+    target: { kind: 'navigation', channelId: 'yttv:espn2', url: 'https://tv.youtube.com/watch?v=sampleESPN2', verifiedAt: now, evidenceClass: 'LIVE' } };
+}
+test('New show and the selected-channel picker work from an empty remote and reflect startup and capacity', async () => {
   const window = new Window({ url: 'http://127.0.0.1/', settings: { enableJavaScriptEvaluation: true, suppressInsecureJavaScriptEnvironmentWarning: true } });
   Object.defineProperty(window, 'MessageChannel', { value: class { port1 = { onmessage: null as null | (() => void) }; port2 = { postMessage: () => window.setTimeout(() => this.port1.onmessage?.(), 0) }; } });
   window.console.timeStamp = () => {};
@@ -16,12 +23,20 @@ test('New show is available from an empty remote and reflects startup and the fo
   const api = (window as any).RemoteUI, bridge = createDemoBridge(), base = await bridge.getSnapshot();
   let state = { ...base, mode: 'extension' as const, panes: [] as typeof base.panes, openingDefaultShow: false };
   let listener = () => {}, dispose = () => {}; bridge.getSnapshot = () => structuredClone(state); bridge.subscribe = fn => { listener = fn; return () => {}; }; bridge.refresh = async () => { listener(); return { ok: true }; };
+  const picks: string[] = [];
+  bridge.refreshChannels = async () => { picks.push('refresh'); state.guide = [espn2Guide()]; listener(); return { ok: true }; };
+  bridge.createPane = async channelId => { picks.push(channelId); return { ok: true }; };
   const button = (text: string) => [...window.document.querySelectorAll('button')].find(b => b.textContent === text)!;
   try {
     await api.act(async () => { dispose = api.mountRemote(window.document.getElementById('test-root'), bridge); });
-    assert.equal(button('New show').disabled, false); assert.equal(button('Pick a channel'), undefined);
+    assert.equal(button('New show').disabled, false); assert.equal(button('Pick a channel').disabled, false);
     assert.equal(button('Arrange shows').disabled, false, 'layout planning is available before creating shows');
     assert.match(window.document.querySelector('.first-use')!.textContent!, /start your last channel/);
+    await api.act(async () => button('Pick a channel').click());
+    assert.equal(button('Choose ESPN2').disabled, false);
+    await api.act(async () => button('Choose ESPN2').click());
+    assert.deepEqual(picks, ['refresh', 'yttv:espn2']);
+    assert.equal(window.document.activeElement, button('Pick a channel'));
     await api.act(async () => button('New show').click());
     assert.deepEqual(commands.map(c => c.type), ['NEW_SHOW']);
     state.openingDefaultShow = true; await api.act(async () => listener()); assert.equal(button('Opening…').disabled, true);
@@ -36,6 +51,94 @@ test('New show is available from an empty remote and reflects startup and the fo
     assert.equal(button('New show').disabled, false);
     state.panes = Array.from({ length: 4 }, (_, i) => ({ ...state.panes[0], id: i === 0 ? 'main' : `pane-${i}`, isMain: i === 0 }));
     await api.act(async () => listener()); assert.equal(button('New show').disabled, true);
+  } finally { await api.act(async () => dispose()); await window.happyDOM.abort(); }
+});
+
+test('closed-window remote starts the saved ESPN2 and Prime setup once, keeps window controls available, and reuses the saved inputs', async () => {
+  const window = new Window({ url: 'http://127.0.0.1/', settings: { enableJavaScriptEvaluation: true, suppressInsecureJavaScriptEnvironmentWarning: true } });
+  Object.defineProperty(window, 'MessageChannel', { value: class { port1 = { onmessage: null as null | (() => void) }; port2 = { postMessage: () => window.setTimeout(() => this.port1.onmessage?.(), 0) }; } });
+  window.console.timeStamp = () => {};
+  const commands: Record<string, unknown>[] = [];
+  const workArea = { left: -3440, top: 24, width: 3440, height: 1416 };
+  const intent = areaIntent(workArea, { left: -1720, top: 24, width: 1720, height: 912 }, false, 'philips')!;
+  const primeUrl = 'https://www.amazon.com/gp/video/detail/B0HNDD55JZ';
+  const bridge = createDemoBridge(), base = await bridge.getSnapshot(), record = base.mixed!.record!, primeSlot = record.slots[1];
+  const state: DesktopSnapshot = { ...base, mode: 'extension', workerBuild: 'worker-test', guide: [espn2Guide()], panes: [],
+    workspace: { actual: [], enrolled: false, available: true, expanded: false, intent: null, notice: '', savedLayouts: { 2: { mode: 'top-bottom', intent } } } };
+  let releaseStart!: (response: { ok: boolean }) => void;
+  const startResult = new Promise<{ ok: boolean }>(resolveStart => { releaseStart = resolveStart; });
+  let listener = () => {}, dispose = () => {};
+  (window as any).chrome = { permissions: { contains: async () => true }, system: { display: { getInfo: async () => [{ id: 'philips', name: 'Philips PHL 346E2C', workArea }] } },
+    runtime: { sendMessage: async (command: Record<string, unknown>) => {
+      commands.push(command);
+      return command.type === 'START_SESSION' ? startResult : { ok: true };
+    } } };
+  window.eval(`${(await bundle).outputFiles[0].text}\nwindow.RemoteUI = RemoteUI;`);
+  window.document.body.innerHTML = '<div id="test-root"></div>';
+  const api = (window as any).RemoteUI;
+  bridge.getSnapshot = () => structuredClone(state);
+  bridge.subscribe = callback => { listener = callback; return () => {}; };
+  bridge.refresh = async () => { listener(); return { ok: true }; };
+  bridge.queueIntent = async queueIntent => { commands.push(queueIntent); return { ok: true }; };
+  const button = (label: string) => [...window.document.querySelectorAll('button')].find(element => element.textContent === label)!;
+  const click = async (label: string) => {
+    const control = button(label); assert(control && !control.disabled, label);
+    await api.act(async () => control.click());
+  };
+  const input = () => window.document.querySelector<InstanceType<typeof window.HTMLInputElement>>('.session input[type=url]')!;
+  const layout = () => window.document.querySelector<InstanceType<typeof window.HTMLSelectElement>>('.session select')!;
+  const mount = async () => api.act(async () => { dispose = api.mountRemote(window.document.getElementById('test-root'), bridge); });
+  try {
+    await mount();
+    assert.equal(button('Start').disabled, true);
+    assert.match(layout().textContent!, /Philips PHL 346E2C · Stacked · 2 shows/);
+    await click('Choose channel'); await click('Choose ESPN2');
+    assert.equal(window.document.activeElement, button('ESPN2'));
+    assert.equal(commands.length, 0, 'draft selection never opens a player');
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!.call(input(), primeUrl);
+    await api.act(async () => input().dispatchEvent(new window.Event('input', { bubbles: true })));
+    layout().value = '2';
+    await api.act(async () => layout().dispatchEvent(new window.Event('change', { bubbles: true })));
+    assert.equal(button('Start').disabled, false);
+    await api.act(async () => {
+      button('Start').click();
+      button('Start').click();
+    });
+    assert.equal(commands.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(commands[0])), { namespace: 'yttv-desktop.v1', type: 'START_SESSION', channelId: 'yttv:espn2', primeUrl, layoutId: '2' });
+    state.panes = [{ id: 'main', channelId: 'yttv:espn2', channelName: 'ESPN2', muted: true, isMain: true }];
+    state.viewingSession = { channelId: 'yttv:espn2', primeUrl, layoutId: '2', starting: true };
+    await api.act(async () => listener());
+    assert.equal(button('Channel').disabled, false, 'Prime opening cannot disable the existing channel controls');
+    state.viewingSession = { ...state.viewingSession, starting: false, primeSlotId: primeSlot.id, canRetryPrime: true };
+    record.ownership.push({ slotId: primeSlot.id, service: 'prime-video', tabId: 9, windowId: 10, ordinaryUrl: primeUrl, createdHere: true });
+    await api.act(async () => releaseStart({ ok: true }));
+    await api.act(async () => dispose()); await mount();
+    assert.match(window.document.querySelector('.session')!.textContent!, /Watch LIVE/);
+    await click('Focus Prime Video');
+    assert.equal(commands[1].action, 'focus'); assert.equal(commands[1].slotId, primeSlot.id);
+    assert.equal(commands[1].generation, primeSlot.generation);
+    assert.equal(button('Retry Prime Video'), undefined, 'a surviving window offers focus');
+    record.ownership = [];
+    state.viewingSession.primeSlotId = undefined;
+    await api.act(async () => listener());
+    await click('Retry Prime Video');
+    assert.equal(commands[2].type, 'RETRY_SESSION_PRIME');
+    state.panes = [{ id: 'prime', service: 'prime-video', channelId: 'native-video', channelName: 'Prime Video', muted: true }];
+    state.viewingSession = { ...state.viewingSession, canRetryTop: true, primeSlotId: primeSlot.id };
+    record.ownership.push({ slotId: primeSlot.id, service: 'prime-video', tabId: 9, windowId: 10, ordinaryUrl: primeUrl, createdHere: true });
+    await api.act(async () => listener());
+    await click('Retry YouTube TV');
+    assert.deepEqual(commands[3], commands[0], 'retry fills the missing top slot using the original session inputs');
+    assert.match(window.document.body.textContent!, /Remote build source · Worker build worker-test/);
+    state.panes = []; record.ownership = [];
+    state.viewingSession = { channelId: 'yttv:espn2', primeUrl, layoutId: '2', starting: false };
+    await api.act(async () => dispose()); await mount();
+    assert.equal(input().value, primeUrl);
+    assert.equal(layout().value, '2');
+    assert(button('ESPN2'));
+    assert.equal(button('Start').disabled, false, 'the saved session is ready from closed windows');
+    assert.equal(commands.length, 4, 'neither reopen launched a window');
   } finally { await api.act(async () => dispose()); await window.happyDOM.abort(); }
 });
 

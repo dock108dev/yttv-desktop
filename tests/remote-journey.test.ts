@@ -20,6 +20,7 @@ test('real remote → bridge → worker journey targets four feeds, reflows, pre
   window.console.timeStamp = () => {};
   Object.assign(window.screen, { availWidth: 1920, availHeight: 1040, availLeft: 0, availTop: 30 });
   const listeners = new Set<any>(), removed = new Set<any>(), local: any = {}, session: any = {}, log: any[] = [];
+  const queueMessages: any[] = [];
   const tabs = new Map<number, any>([[1, { id: 1, windowId: 10, index: 1, pinned: false, active: true, url: 'https://tv.youtube.com/watch?v=original', mutedInfo: { muted: true } }], [9, { id: 9, windowId: 10, index: 0, url: 'https://owner.example/' }]]);
   const windows = new Map<number, any>([[10, { id: 10, left: 20, top: 30, width: 1200, height: 800, state: 'normal' }]]);
   const now = new Date().toISOString();
@@ -35,6 +36,7 @@ test('real remote → bridge → worker journey targets four feeds, reflows, pre
   const api: any = {
     runtime: { id: 'local', getURL: (p: string) => `chrome-extension://${p === 'player-start.html' ? 'a'.repeat(32) : 'local'}/${p}`, onMessage: event(listeners), sendMessage: (m: any) => {
       if (m.type === 'STATE_CHANGED') { for (const fn of [...listeners]) fn(m, sender, () => {}); return Promise.resolve(); }
+      if (m.type === 'QUEUE') { m = JSON.parse(JSON.stringify(m)); queueMessages.push(m); }
       return new Promise(res => { for (const fn of [...listeners]) fn(m, sender, res); });
     } },
     storage: { local: store(local), session: store(session), onChanged: event() },
@@ -279,6 +281,22 @@ test('real remote → bridge → worker journey targets four feeds, reflows, pre
     assert.equal((await snapshot()).panes.length,2);
     assert.equal(tabs.get(30).mutedInfo.muted,false); assert.equal(tabs.get(31).mutedInfo.muted,false);
     assert.equal(log.length,audibleBoundary,'automatic connection and subsequent observations preserve existing native tab audio choices');
+
+    const amazonLink = 'https://www.amazon.com/gp/video/detail/B0HNDD55JZ';
+    const service = window.document.querySelector('.mixed-queue details select');
+    assert(service instanceof window.HTMLSelectElement);
+    service.value = 'prime-video';
+    await uiApi.act(async () => service.dispatchEvent(new window.Event('change', { bubbles: true })));
+    const link = window.document.querySelector('.mixed-queue input[type="url"]');
+    assert(link instanceof window.HTMLInputElement);
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!.call(link, amazonLink);
+    await uiApi.act(async () => link.dispatchEvent(new window.Event('input', { bubbles: true })));
+    await click('Add to queue');
+    assert.equal(queueMessages.at(-1)?.intent.action, 'enqueue');
+    assert.deepEqual(queueMessages.at(-1)?.intent.content, { service: 'prime-video', kind: 'detail', titleId: 'B0HNDD55JZ', url: amazonLink });
+    assert.equal((await snapshot()).mixed.record.items.at(-1)?.content.url, amazonLink);
+    assert.equal(window.document.querySelector('.mixed-queue [role="alert"]'), null);
+    assert([...window.document.querySelectorAll('.mixed-queue button')].some(button => button.textContent === 'Open Prime Video'));
 
   } finally { await uiApi.act(async () => dispose()); await window.happyDOM.abort(); }
 });

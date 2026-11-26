@@ -14,9 +14,36 @@ test('ordinary content URLs canonicalize locally and reject authority, query and
     ['https://www.youtube.com/watch?v=abcdefghijk&feature=share', 'https://www.youtube.com/watch?v=abcdefghijk'],
     ['https://www.netflix.com/watch/123?trackId=1', 'https://www.netflix.com/watch/123'],
     ['https://www.primevideo.com/detail/ABC123', 'https://www.primevideo.com/detail/ABC123'],
+    ['https://www.amazon.com/gp/video/detail/B0HNDD55JZ', 'https://www.amazon.com/gp/video/detail/B0HNDD55JZ'],
+    ['https://www.amazon.com/gp/video/detail/B0HNDD55JZ/', 'https://www.amazon.com/gp/video/detail/B0HNDD55JZ'],
   ];
   for (const [input, expected] of accepted) { const r = recognizeContent(input); assert.equal(r.status, 'ok'); if (r.status === 'ok') assert.equal('url' in r.value && r.value.url, expected); }
   for (const bad of ['http://youtu.be/abcdefghijk', 'https://www.youtube.com:443/watch?v=abcdefghijk', 'https://a@www.youtube.com/watch?v=abcdefghijk', 'https://www.youtube.com/watch?v=abcdefghijk#', 'https://www.youtube.com/watch?v=abcdefghijk&v=abcdefghijk', 'https://www.youtube.com/watch?v=abcdefghijk&token=secret', 'https://www.youtube.com/shorts/abcdefghijk', 'https://youtu.be/a%2fb', 'https://www.netflix.com/title/1?other=x', 'https://www.primevideo.com/detail/ABC?si=x', 'https://tv.youtube.com/watch?v=cbs', 'https://www.youtube.com/watch?v=abcdefghijk\n']) assert.equal(recognizeContent(bad).status, 'failure', bad);
+});
+test('the U.S. Prime detail route persists in queue and browser ownership using the existing record', async () => {
+  const ordinaryUrl = 'https://www.amazon.com/gp/video/detail/B0HNDD55JZ';
+  const prime = { service: 'prime-video', kind: 'detail', titleId: 'B0HNDD55JZ', url: ordinaryUrl } as const;
+  const record = emptyMixed(randomUUID);
+  editQueue(record, { action: 'enqueue', requestId: randomUUID(), revision: 0, content: prime, label: 'Duke vs. UConn' }, randomUUID, Date.now());
+  record.ownership.push({ slotId: record.slots[1].id, service: 'prime-video', tabId: 12, windowId: 34, ordinaryUrl, createdHere: true });
+  const loaded = inspectMixed(record);
+  assert.equal(loaded.writable, true);
+  assert.deepEqual(loaded.record?.items[0].content, prime);
+  assert.deepEqual(loaded.record?.ownership, record.ownership);
+  for (const rejected of [
+    'https://www.amazon.com/ap/signin',
+    'https://www.amazon.com/dp/B0HNDD55JZ',
+    'https://www.amazon.com/gp/video/detail/B0HNDD55JZ?autoplay=1',
+    'https://www.amazon.com/gp/video/detail/B0HNDD55JZ#watch',
+    'https://www.amazon.com/gp/video/detail/B0HNDD55JZ//',
+    'https://www.amazon.com/gp/video/detail/../detail/B0HNDD55JZ',
+    'https://www.amazon.com/gp/video/detail/%42' + '0HNDD55JZ',
+    'https://amazon.com/gp/video/detail/B0HNDD55JZ',
+    'https://www.amazon.com:443/gp/video/detail/B0HNDD55JZ',
+  ]) {
+    assert.equal(recognizeContent(rejected).status, 'failure', rejected);
+    assert.equal(inspectMixed({ ...record, ownership: [{ ...record.ownership[0], ordinaryUrl: rejected }] }).writable, false, rejected);
+  }
 });
 test('storage preserves damaged/future/oversized envelopes and exposes valid items without authorizing writes', async () => {
   const r = emptyMixed(randomUUID); editQueue(r, enqueue(0), randomUUID, Date.now());
@@ -69,4 +96,13 @@ test('capacity deduplicates bound claims but retains uncertainty; IPC rejects un
   Object.assign(r.claims[0], { phase: 'resource-bound', tabId: 2, windowId: 2 });
   assert.equal(mixedCapacity(r, [1, 2, 3]), 3); assert.equal(mixedCapacity(r, [1, 2, 3], 1), 4);
   const intent = enqueue(0); assert(validQueueIntent(intent)); assert(!validQueueIntent({ ...intent, tabId: 100 })); assert(!validQueueIntent({ ...intent, requestId: 'short' }));
+});
+
+test('queue IPC requires a known action and its complete fields', () => {
+  const base = { requestId: randomUUID(), revision: 0 };
+  assert(!validQueueIntent({ ...base, action: 'toString' }));
+  assert(!validQueueIntent({ ...base, action: 'cancel' }));
+  assert(!validQueueIntent({ ...base, action: 'focus', generation: 0 }));
+  assert(validQueueIntent({ ...base, action: 'focus', generation: 0, slotId: randomUUID() }));
+  assert(validQueueIntent({ ...base, action: 'retry-storage' }));
 });

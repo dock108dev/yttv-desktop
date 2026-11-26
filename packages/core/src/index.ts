@@ -34,7 +34,7 @@ export interface GuideEntry {
   metadataSource?: 'OBSERVED' | 'CACHED';
   channel: ChannelRef; programTitle?: string; nextProgramTitle?: string;
   programStart?: string; programEnd?: string; league?: string; teamIds?: string[];
-  available: boolean; target: PlaybackTarget | null; observedAt: string; evidenceClass: EvidenceClass;
+  available: boolean; target: PlaybackTarget | null; nativeTune?: true; observedAt: string; evidenceClass: EvidenceClass;
 }
 export interface SportsEvent {
   id: string; league: string; homeTeam: Team; awayTeam: Team;

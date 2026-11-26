@@ -8,7 +8,7 @@ export async function discoverTests(root) {
   const files = [];
   async function visit(folder) {
     for (const entry of await readdir(folder, { withFileTypes: true })) {
-      if (entry.name === 'node_modules' || entry.name === 'dist') continue;
+      if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === '.build') continue;
       const path = resolve(folder, entry.name);
       if (entry.isDirectory()) await visit(path);
       else if (entry.isFile() && /\.test\.tsx?$/.test(entry.name)) files.push(path);

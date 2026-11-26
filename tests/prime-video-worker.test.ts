@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { harness } from './helpers/viewing-worker';
 import { MIXED_KEY } from '../packages/storage/src/media-queue';
 import { createPrimeVideoConnection } from '../apps/chrome-extension/src/prime-video';
+import { planLayout } from '../packages/quadbox/src/geometry';
 const content = { service: 'prime-video', kind: 'detail', titleId: 'Ab0123', url: 'https://www.primevideo.com/detail/Ab0123' } as const;
 async function setup(empty = false) {
   const h = await harness(); if (empty) h.tabs.delete(1); h.controls.youtubePermission = true; h.controls.primeVideoPermission = true; h.controls.nowOffset = 2000;
@@ -29,6 +30,72 @@ test('Prime starts empty muted, retains intent/claim and reports attention; rest
   const before = h.log.length; h.start(); await h.snapshot(); await h.settle();
   assert.equal(h.local[MIXED_KEY].items.length, 1); assert.equal(h.local[MIXED_KEY].receipts.length, 0);
   assert(!h.log.slice(before).some(x => x.type === 'create' || x.type.includes('control') || x.type === 'player' || x.value?.url || x.value?.muted !== undefined));
+});
+test('U.S. Prime game opens in slot two without host access and arranges below YouTube TV', async () => {
+  const h = await setup();
+  h.controls.primeVideoPermission = false;
+  h.controls.hideAmazonUrl = true;
+  const workArea = { left: -3440, top: 26, width: 3440, height: 1414 };
+  const area = { left: workArea.left + 1720, top: workArea.top, width: 1720, height: Math.floor(workArea.height * .65) };
+  h.controls.display = { id: 'philips', name: 'PHL 346E2C', workArea };
+  Object.assign(h.tabs.get(1), { index: 0, pinned: false });
+  const unrelated = { id: 9, windowId: 1, index: 1, url: 'https://owner.example/' };
+  h.tabs.set(unrelated.id, unrelated);
+  const originalWindow = structuredClone(h.windows.get(1));
+  const titleId = 'B0HNDD55JZ', url = 'https://www.amazon.com/gp/video/detail/B0HNDD55JZ';
+  const launchAt = h.log.length;
+  const { result, id, slot } = await h.launch(1, { service: 'prime-video', kind: 'detail', titleId, url });
+  assert(result.ok, result.reason);
+  const prime = h.tabs.get(id);
+  assert.equal(prime.url, url);
+  assert.equal(prime.mutedInfo.muted, true);
+  assert.equal(h.windows.get(prime.windowId).type, 'normal');
+  assert.deepEqual([...h.tabs.values()].filter(tab => tab.windowId === prime.windowId), [prime]);
+  const launchOperations = h.log.slice(launchAt);
+  const isolatedAt = launchOperations.findIndex(row => row.type === 'tab' && row.id === id && row.value.muted === true && !row.value.url);
+  const navigatedAt = launchOperations.findIndex(row => row.type === 'tab' && row.id === id && row.value.url === url);
+  assert(isolatedAt >= 0 && navigatedAt > isolatedAt);
+  assert(!launchOperations.some(row => row.type === 'inject' || row.type === 'player' || row.type === 'playback' || row.type.includes('control')));
+  assert.equal(h.tabs.get(1).mutedInfo.muted, false);
+
+  // The owner controls playback and may unmute in Chrome. Geometry preserves that choice.
+  prime.url = 'https://www.amazon.com/gp/video/watch';
+  prime.mutedInfo = { muted: false, reason: 'user' };
+  const beforeArrange = h.log.length;
+  const layout = await h.sendFrom({ type: 'SET_TV_AREA', workArea, area, displayId: 'philips', layout: 'top-bottom', plannedCount: 2 }, h.sender);
+  assert(layout.ok, layout.reason);
+  const arrange = () => h.sendFrom({ type: 'APPLY_LAYOUT' }, h.sender);
+  const arranged = await arrange();
+  assert(arranged.ok, arranged.reason);
+  const state = await h.send({ type: 'GET_SNAPSHOT' });
+  const plan = planLayout(area, 2, 8, 'top-bottom');
+  assert(plan.ok);
+  assert.deepEqual(JSON.parse(JSON.stringify(state.workspace.actual.map((row: any) => row.bounds))), plan.bounds);
+  assert.deepEqual(Array.from(state.panes, (pane: any) => pane.tabId), [1, id]);
+  assert.deepEqual(Array.from(state.mixed.nativePrimeWindowSlotIds), [slot.id]);
+  assert.equal(state.pendingFeedCreations, 0);
+  assert.equal(state.mixed.record.items.length, 1);
+  assert.equal(state.mixed.record.receipts.length, 0);
+  assert(!h.log.slice(beforeArrange).some(row => row.type === 'tab' || row.type === 'inject' || row.type === 'player' || row.type === 'playback'));
+  assert.deepEqual(h.windows.get(1), originalWindow, 'the window containing the unrelated tab was preserved');
+  assert.deepEqual(h.tabs.get(9), unrelated);
+  assert.deepEqual(prime.mutedInfo, { muted: false, reason: 'user' });
+
+  const beforeRestart = h.log.length;
+  h.start();
+  const recovered = await h.send({ type: 'GET_SNAPSHOT' });
+  assert.deepEqual(Array.from(recovered.panes, (pane: any) => pane.tabId), [1, id]);
+  assert.deepEqual(Array.from(recovered.mixed.nativePrimeWindowSlotIds), [slot.id]);
+  assert.equal(h.log.length, beforeRestart, 'worker wake does not replay placement, navigation or playback');
+  assert((await arrange()).ok);
+
+  // Browser restart loses session-only evidence, even if durable queue records remain.
+  for (const key of Object.keys(h.session)) delete h.session[key];
+  h.start();
+  const afterBrowserRestart = await h.send({ type: 'GET_SNAPSHOT' });
+  assert(!afterBrowserRestart.panes.some((pane: any) => pane.tabId === id));
+  assert(afterBrowserRestart.mixed.record.ownership.some((owner: any) => owner.tabId === id));
+  assert.equal(afterBrowserRestart.mixed.record.items.length, 1);
 });
 test('denial, save failure and explicit Connect cannot consume or adopt an unverified Prime player', async () => {
   const h = await setup(); h.controls.primeVideoPermission = false; assert.equal((await h.launch()).result.code, 'PRIME_VIDEO_ACCESS_REQUIRED'); assert(!h.log.some(x => x.type === 'create'));

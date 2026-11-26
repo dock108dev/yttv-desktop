@@ -1,6 +1,14 @@
 # Architecture
 
-The runtime is a Chrome Manifest V3 extension with a React remote and an isolated page drawer. Video, sign-in and account controls remain in native provider windows. The separate loopback fixture preview has no playback or account integration. There is no backend, account sync, protected-stream composition or remote telemetry.
+Chrome hosts the signed-in provider windows. The native SwiftUI Mac app owns its window launches, placement, saved setups and layouts, combines the guide sources and serves its active session to the iPhone. The separate Chrome extension uses its own Manifest V3 worker for the React remote and isolated page drawer. Video, sign-in and account controls stay in the provider’s Chrome windows. The fixture preview uses illustrative data.
+
+## Native apps
+
+`TVRemoteCore` contains the Swift guide, layout and remote protocol values. `TVRemoteCatalog` reconciles provider destinations and attributed supplemental listings. `TVRemoteMac` owns persistence and serializes commands from the Mac and paired phone. `TVRemoteNetworking` provides Bonjour discovery and paired TLS transport. `TVRemotePhone` renders one adaptive guide and session across compact and wide layouts.
+
+Native Start uses two independently selected destinations from YouTube TV, Prime Video, YouTube or Netflix. The Mac sends Chrome a unique local preparation URL for each new window. It identifies and places the matching top-level window through macOS Accessibility before the local page redirects to the selected provider. Ownership is held in memory while the Mac app runs. Focus uses the owned window, and Retry can reopen a closed slot. The provider page handles playback and audio. [Native setup](../apps/native/README.md) · [Link sources](NATIVE_CATALOG.md)
+
+Mac layouts can stack or split the pair in a chosen display area or store an independent rectangle and display for each window. Existing layouts without an arrangement decode as stacked. The Mac resolves saved fractions against display bounds and usable work areas and reads back the resulting Chrome window bounds. **Arrange Active Windows** acts on the currently owned pair.
 
 ## Agreed delivery requirements
 
@@ -14,7 +22,7 @@ The existing YouTube TV experience is the owner-reported working baseline. Prese
 
 ### Optional backlog
 
-Automatic queue advancement, universal catalog/search, broader regional and alternate URL forms, and literal single-window composition are outside the agreed first delivery. They have no assigned execution work or completion dependency. Native macOS/Safari clients and independent sports scores remain outside this Chrome delivery.
+Automatic queue advancement, a universal catalog, broader regional and alternate URL forms, and literal single-window composition remain optional for the Chrome remote. The separate native workflow covers the mixed two-slot case.
 
 ## Module ownership
 
@@ -49,7 +57,7 @@ The worker serializes managed operations. Ownership binds tab/window identity; n
 
 Quadbox's four-total limit includes owned tabs and pending or uncertain creation. Account concurrency is independent. Focus and geometry never enable audio. New and replaced players are muted before navigation. Explicit audio enable mutes all managed players before enabling the selected one, requires readback, and attempts compensation on failure. Volume changes preserve mute. Native controls remain the fallback when a provider cannot establish capability.
 
-YouTube TV startup uses a fresh native live listing and makes one native Play request. Guide discovery uses an inactive browser-muted helper with a 15-second deadline, coalesced requests and cooldown. Only its exact owned tab is cleaned up; a moved or repurposed tab is left alone. Watch targets must be ordinary allowlisted URLs, match channel identity and have live guide/target observations no older than 30 minutes. Cached metadata cannot renew navigation authority.
+YouTube TV startup uses a fresh native listing and makes at most one native Play request after readiness and channel identity match. The muted Live helper scans the native guide's scrolling viewport within its existing deadline. Cold startup uses a fresh ordinary watch link when available. When the provider exposes a labeled Watch control with a placeholder link, the prepared player opens Live, scrolls to the exact current channel, and invokes its unique enabled native control once. The worker requires the matching watch document and channel before requesting Play. Cached names can select a channel for fresh resolution in the muted guide. Only the exact owned helper tab is cleaned up, and ordinary links still require allowlisted routes and fresh channel-bound observations.
 
 ## Queue and persistence
 
@@ -60,6 +68,8 @@ Cancellation revokes pending work but retains uncertain resources until exact cl
 Preferences use a serialized store. Live edits from both IPC and preview use storage-owned validation and patch merging. Confirmed switches alone update current/previous/recent channel history. Cached guide data contains presentation metadata, never watch targets. Mixed queue records use a separate bounded versioned envelope; unreadable or newer records remain read-only rather than being reset.
 
 Session records and durable local backups recover known ownership and geometry. Recovery observes audio without replaying enable/mute, Play or navigation. The remote automatically connects detected YouTube TV watch players within the four-player limit, with fresh adapter validation and visible overflow/failure recovery. Changed browser IDs cannot inherit historical Return authority. Legacy saved-layout identifiers remain readable, but saved targets and the retired mute-lock field grant no control authority. Browser mutations and storage writes are separate operations, so a failure does not imply complete rollback.
+
+The saved two-show setup keeps the YouTube TV channel ID, ordinary Amazon detail link and saved layout selection. Start uses the worker's serialized ownership and placement paths. Each exact owned window can be placed in its assigned rectangle while its player is still loading. A verified Prime window counts toward capacity and can be focused while native playback remains pending. YouTube TV channel changes and independent player controls remain available. Prime retry focuses a surviving verified window or recreates its assigned slot after confirmed closure. Uncertain ownership uses the normal interrupted-window recovery path. Reopening the remote reads the session and surviving slots without relaunching them.
 
 ## Layout and drawing
 
@@ -77,7 +87,7 @@ Each adapter implements the service/content/capability/observation contracts in 
 
 - **YouTube TV:** native guide and player DOM drive channel navigation and supported controls. Selectors stay in `packages/yttv-adapter`; the content bridge also owns drawer and native-volume notifications.
 - **YouTube:** ordinary watch identity and supported controls use `packages/youtube-adapter`. Ads/loading/unknown identity cannot consume queue intent. Live content does not report on-demand completion. DOM assumptions are fixture-tested, not a stable provider API or proof of live playback.
-- **Prime Video and Netflix:** URL recognition, optional permissions and native attention-window lifecycles exist. Main-content/episode identity, readiness, Play/Pause, native mute/volume and completion remain unavailable. Connect refuses adoption, queue items stay pending, and shared audio enable is blocked when mute readback is unknown. Adapters do not guess selectors or inspect private provider state.
+- **Prime Video and Netflix:** URL recognition, optional permissions and native attention-window lifecycles exist. The U.S. Amazon Prime detail route can open, place and focus a dedicated native window without Amazon host access. The worker verifies the exact browser-session tab/window for placement and focus. Sign-in and the Watch action stay in the native Prime window. Main-content/episode identity, readiness, Play/Pause, native mute/volume and completion remain unavailable. Connect refuses adoption, queue items stay pending, and shared audio enable is blocked when mute readback is unknown. Adapters do not guess selectors or inspect private provider state.
 
 Optional providers share top-frame installation, protocol namespaces, sender/nonce checks and rebind invalidation. Pending replies keep their request nonce across rebinding. Worker connections additionally check permission, current URL, browser document, tab/window, player key, monotonic observations and slot generation. Lost access revokes control but retains intent and uncertain capacity. See [usage](../START_HERE.md#regular-youtube) for accepted link forms and [security](SECURITY.md#optional-access) for exact permissions.
 
@@ -87,4 +97,4 @@ Keep the worker's original-player identity, volume epochs, first-start cancellat
 
 The shared UI keeps surface selection, keyboard dispatch and focus-sensitive controls together; snapshot subscription and shortcut drafts have separate owners. UI tests share a controlled DOM lifecycle. The stylesheet is an ordered cascade with later responsive overrides used by both drawer and preview; component extraction must preserve that order and scope.
 
-Safari/macOS and event-resolver workspaces are non-executable placeholders. Independent sports scores, arbitrary provider embedding, stream interception and DRM bypass are not implemented.
+The Safari and event-resolver workspaces are non-executable placeholders. The Chrome extension’s adapters handle its provider-specific controls. The standalone Mac app uses native window management and ordinary provider links.

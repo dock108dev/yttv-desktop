@@ -8,10 +8,22 @@ export async function recoveredSession(api: typeof chrome, keys: string[]): Prom
 }
 const writeQueues = new WeakMap<object, Promise<void>>();
 export async function saveWorkspaceSession(api: typeof chrome, values: Record<string, unknown>) {
-  await api.storage.session.set(values);
   const next = (writeQueues.get(api) ?? Promise.resolve()).catch(() => undefined).then(async () => {
     const backup = (await api.storage.local.get(WORKSPACE_RECOVERY_KEY))[WORKSPACE_RECOVERY_KEY] as Record<string, unknown> | undefined;
-    await api.storage.local.set({ [WORKSPACE_RECOVERY_KEY]: { ...backup, ...values } });
+    const keys = Object.keys(values);
+    const previous = await api.storage.session.get(keys);
+    await api.storage.session.set(values);
+    try { await api.storage.local.set({ [WORKSPACE_RECOVERY_KEY]: { ...backup, ...values } }); }
+    catch {
+      // A failed durable write must not leave a session record pointing to rolled-back geometry.
+      try {
+        const present = keys.filter(key => previous[key] !== undefined);
+        const missing = keys.filter(key => previous[key] === undefined);
+        if (present.length) await api.storage.session.set(Object.fromEntries(present.map(key => [key, previous[key]])));
+        if (missing.length) await api.storage.session.remove(missing);
+      } catch { throw new Error('Workspace state could not be saved or its prior session record restored.'); }
+      throw new Error('Workspace state could not be saved.');
+    }
   });
   writeQueues.set(api, next); await next;
 }

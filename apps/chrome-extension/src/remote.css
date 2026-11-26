@@ -159,6 +159,24 @@ main > details > summary { min-height: 36px; padding-block: 8px; }
 .layout-access button { flex: 1; padding-inline: 6px; }
 .layout-edit { border-color: var(--blue); color: var(--blue); }
 .layout-access small { margin-top: 6px; font-size: 12px; }
+.session {
+  margin-block: 10px;
+  padding: 12px;
+  border: 1px solid #a3b7d1;
+  border-radius: 12px;
+  background: #fff;
+}
+.session h2 { margin-bottom: 8px; }
+.session label { margin-block: 8px; }
+.session-channel { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 500; }
+.session-channel button { flex: 0 1 58%; }
+.session input[type="url"] {
+  width: 100%; min-height: 44px; margin-top: 5px; padding: 8px 10px; border: 1px solid var(--line);
+  border-radius: 8px; background: #fff; color: inherit;
+}
+.session button[type="submit"] { width: 100%; }
+.session > small, .session > .actions { margin-top: 8px; }
+.session small.session-error { color: #8a2b25; }
 .found-count { display: block; text-align: right; }
 .existing-players { padding-block: 8px; }
 .existing-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }

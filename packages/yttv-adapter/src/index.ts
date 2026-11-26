@@ -23,6 +23,15 @@ export function freshLiveTarget(entry: GuideEntry, now = Date.now()): boolean {
   const age = now - Date.parse(target.verifiedAt);
   return Number.isFinite(age) && age >= 0 && age <= TARGET_MAX_AGE_MS;
 }
+export function freshGuideTune(entry: GuideEntry, now = Date.now()): boolean {
+  return entry.nativeTune === true && freshGuideObservation(entry, now) && entry.programs?.[0]?.context === 'CURRENT';
+}
+export function currentGuideProgramMatches(entry: GuideEntry, title: string): boolean {
+  const current = entry.programs?.[0];
+  if (current?.context !== 'CURRENT' || normalizeText(current.title) !== normalizeText(title)) return false;
+  const now = Date.now();
+  return (!entry.programStart || Date.parse(entry.programStart) <= now) && (!entry.programEnd || Date.parse(entry.programEnd) > now);
+}
 export interface PlaybackObservation {
   playing: boolean | null; muted: boolean | null; volume?: number | null; readyState: number | null;
   currentTime: number | null; width: number | null; height: number | null;
@@ -83,11 +92,49 @@ export function parseGuide(document: Document, now = new Date().toISOString()): 
     const url = programs[0]?.context === 'UPCOMING' || ambiguous ? null : (href ? navigationUrl(href, document.location?.href) : null) ??
       (currentHref ? navigationUrl(currentHref, document.location?.href) : null);
     const target: PlaybackTarget | null = url ? { kind: 'navigation', channelId, url, verifiedAt: now, evidenceClass: 'LIVE' } : null;
+    const nativeTune = href === 'live' && currentHref === 'live' && /^watch\s+/i.test(label) && programs[0]?.context === 'CURRENT';
     const league = /\bNBA\b/i.test(programs[0]?.title ?? '') ? 'NBA' : undefined;
     entries.push({ channel: { id: channelId, name }, programTitle: programs[0]?.title, nextProgramTitle: programs[1]?.title, programs, league,
-      available: Boolean(target), target, observedAt: now, evidenceClass: 'LIVE' });
+      available: Boolean(target), target, ...(nativeTune ? { nativeTune: true } : {}), observedAt: now, evidenceClass: 'LIVE' });
   }
   return entries;
+}
+export function activateNativeGuideChannel(document: Document, channelId: string, programTitle?: string): boolean {
+  if (document.location.pathname !== '/live' || !parseGuide(document).some(row => row.channel.id === channelId && freshGuideTune(row) &&
+      (!programTitle || currentGuideProgramMatches(row, programTitle)))) return false;
+  const endpoints = [...document.querySelectorAll<HTMLElement>(`${SELECTORS.guideRow} ${SELECTORS.watchEndpoint}`)].filter(endpoint => {
+    const label = /^watch\s+(.+)$/i.exec(endpoint.getAttribute('aria-label') ?? '');
+    return label && stableChannelId(label[1]) === channelId;
+  });
+  if (endpoints.length !== 1) return false;
+  const controls = endpoints[0].querySelectorAll<HTMLElement>('a[href="live"]');
+  const control = controls[0];
+  if (controls.length !== 1 || !visible(control) || [control, endpoints[0]].some(node => node.hasAttribute('disabled') || node.getAttribute('aria-disabled') === 'true')) return false;
+  control.click();
+  return true;
+}
+export async function scanLiveGuide(document: Document, inspect: () => boolean, { signal, settle }: { signal?: AbortSignal; settle?: () => Promise<void> } = {}): Promise<void> {
+  const location = document.location.href;
+  const scroller = document.querySelector<HTMLElement>('#id-bottom-main-content');
+  function waitForRows() {
+    return new Promise<void>(resolve => {
+      const finish = () => { clearTimeout(timer); signal?.removeEventListener('abort', finish); resolve(); };
+      // A scroll can first recycle the old DOM nodes and only bind the new rows after
+      // layout. Sample after the native viewport has had time to update its bindings.
+      const timer = setTimeout(finish, 120);
+      signal?.addEventListener('abort', finish, { once: true });
+    });
+  }
+  if (document.location.pathname !== '/live' || signal?.aborted) return;
+  while (document.location.href === location && !signal?.aborted) {
+    if (inspect() || !scroller?.clientHeight) return;
+    const top = scroller.scrollTop;
+    if (top >= scroller.scrollHeight - scroller.clientHeight - 1) return;
+    const before = settle?.() ?? waitForRows();
+    scroller.scrollTop = top + Math.max(1, Math.floor(scroller.clientHeight * .75));
+    await before;
+    if (scroller.scrollTop <= top) return;
+  }
 }
 /** Return the visible advancing player before hidden/paused preview nodes. */
 export function activeVideo(document: Document): HTMLVideoElement | null {
@@ -109,7 +156,7 @@ export function createDOMAdapter(document: Document, options: { ignoreElement?: 
     // Hidden SPA guide nodes are not a fresh observation. Identical rows must not renew old target timestamps.
     if (route === 'guide') {
       const parsed = parseGuide(document, observedAt);
-      const signature = JSON.stringify(parsed.map(entry => [entry.channel.id, entry.target?.url, entry.programTitle, entry.nextProgramTitle, entry.programs]));
+      const signature = JSON.stringify(parsed.map(entry => [entry.channel.id, entry.target?.url, entry.nativeTune, entry.programTitle, entry.nextProgramTitle, entry.programs]));
       if (parsed.length && signature !== guideSignature) { guide = parsed; guideObservedAt = observedAt; guideSignature = signature; }
     }
     const player = activeVideo(document);

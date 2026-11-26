@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { planLayout } from '../packages/quadbox/src/geometry';
 import { createWorkspace, AREA_KEY } from '../apps/chrome-extension/src/workspace';
+import type { NativeViewingLayout } from '../packages/storage/src/viewing-session';
 import { chooseMonitors, thisScreen } from '../apps/chrome-extension/src/display';
 import { validCommand } from '../apps/chrome-extension/src/adapter';
 const area = { left: -1920, top: -40, width: 1920, height: 1040 };
@@ -13,7 +14,7 @@ function harness() {
   const extra: { id: string; tabId: number; windowId: number }[] = [];
   const log: any[] = []; let next = 20, failWindow: number | undefined, clamp = false, permission = false;
   let displays: any[] = [{ id: 'monitor', name: 'External', workArea: area }];
-  const store = (data: Record<string, any>) => ({ get: async (keys: string | string[]) => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(key => [key, structuredClone(data[key])])), set: async (value: object) => Object.assign(data, structuredClone(value)) });
+  const store = (data: Record<string, any>) => ({ get: async (keys: string | string[]) => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(key => [key, structuredClone(data[key])])), set: async (value: object) => Object.assign(data, structuredClone(value)), remove: async (keys: string[]) => { for (const key of keys) delete data[key]; } });
   const api: any = {
     storage: { local: store(local), session: store(session) }, runtime: { getURL: (p: string) => `chrome-extension://test/${p}` },
     permissions: { contains: async () => permission, request: async (r: unknown) => { log.push(['permission', r]); return permission; } },
@@ -55,6 +56,52 @@ test('layout planning saves before opening shows and validates the selected coun
   assert(validCommand({ namespace: 'yttv-desktop.v1', type: 'SET_TV_AREA', workArea: area, area, displayId: 'monitor', layout: 'grid', plannedCount: 4 }));
   assert(!validCommand({ type: 'SET_TV_AREA', workArea: area, area, plannedCount: 5 }));
 });
+const mainDisplay = {
+  id: 'main-display', name: 'Main display', bounds: { left: 0, top: 0, width: 1920, height: 1080 },
+  workArea: { left: 0, top: 28, width: 1820, height: 1052 },
+};
+const sideDisplay = {
+  id: 'side-display', name: 'Side display', bounds: { left: -1440, top: -900, width: 1440, height: 900 },
+  workArea: { left: -1410, top: -880, width: 1410, height: 860 },
+};
+const customNativeLayout: NativeViewingLayout = { slots: [
+  { displayId: mainDisplay.id, x: .5, y: 0, width: .5, height: .6 },
+  { displayId: sideDisplay.id, x: 0, y: .5, width: .5, height: .5 },
+] };
+const customNativeBounds = [
+  { left: 960, top: 28, width: 860, height: 620 },
+  { left: -1410, top: -450, width: 690, height: 430 },
+];
+
+test('native layouts use the selected orientation and clip independently placed windows to their displays', async () => {
+  const h = harness(); h.permission(true); h.displays([mainDisplay, sideDisplay]);
+  const w = h.make();
+  const region = { displayId: mainDisplay.id, x: 0, y: 0, width: 1, height: 1 };
+  const legacy = await w.savedPlan(2, region);
+  assert(legacy.ok);
+  assert.deepEqual(legacy.bounds, [
+    { left: 0, top: 28, width: 1820, height: 522 },
+    { left: 0, top: 558, width: 1820, height: 522 },
+  ]);
+  const horizontal = await w.savedPlan(2, { ...region, mode: 'side-by-side' });
+  assert(horizontal.ok);
+  assert.deepEqual(horizontal.bounds, [
+    { left: 0, top: 28, width: 906, height: 1052 },
+    { left: 914, top: 28, width: 906, height: 1052 },
+  ]);
+  const custom = await w.savedPlan(2, customNativeLayout);
+  assert(custom.ok);
+  assert.deepEqual(custom.bounds, customNativeBounds);
+  h.displays([mainDisplay]);
+  assert.equal((await w.savedPlan(2, customNativeLayout) as { code: string }).code, 'AREA_UNAVAILABLE');
+  h.displays([mainDisplay, sideDisplay, sideDisplay]);
+  assert.equal((await w.savedPlan(2, customNativeLayout) as { code: string }).code, 'AREA_UNAVAILABLE');
+  h.displays([mainDisplay, sideDisplay]);
+  const tiny = await w.savedPlan(2, { slots: [customNativeLayout.slots[0], { ...customNativeLayout.slots[1], width: .2 }] });
+  assert.equal(!tiny.ok && tiny.code, 'AREA_TOO_SMALL');
+  assert.deepEqual(h.log, [], 'planning never mutates Chrome');
+});
+
 test('singleton remote survives worker reconnect, close/reopen leaves players intact and emits no audio authority', async () => {
   const h = harness(), w = h.make(); await Promise.all([w.openRemote(), w.openRemote(), w.openRemote()]);
   assert.equal(h.log.filter(x => x[0] === 'create').length, 1);
@@ -112,6 +159,65 @@ test('partial arrangement failure and OS clamping restore previous complete boun
   h.fail(30); assert.equal((await w.arrange()).ok, false); assert.deepEqual([...h.windows], before);
   h.clamp(); assert.equal((await w.arrange()).ok, false); assert.deepEqual([...h.windows], before);
   assert(!h.log.some(x => x[0] === 'tab'));
+});
+
+test('failed durable placement restores the prior session and live bounds before retry', async () => {
+  const h = harness(), w = h.make();
+  assert((await w.setArea(area, area)).ok);
+  assert((await w.enroll()).ok);
+  assert((await w.arrange()).ok);
+  h.add(30);
+  const prior = structuredClone({ session: h.session, local: h.local, windows: [...h.windows] });
+  const write = h.api.storage.local.set;
+  h.api.storage.local.set = async () => { throw Error('fixture write refused'); };
+  const failed = await w.arrange();
+  assert.equal(failed.ok, false);
+  assert.match(failed.reason!, /Workspace state could not be saved/);
+  assert.deepEqual({ session: h.session, local: h.local, windows: [...h.windows] }, prior);
+
+  h.api.storage.local.set = write;
+  assert((await w.arrange()).ok);
+  assert.notDeepEqual(h.session, prior.session);
+  assert.equal(w.snapshot().actual.length, 2);
+});
+
+test('native Prime window joins the stacked layout through exact ownership without URL or audio access', async () => {
+  const h = harness(); h.permission(true);
+  const display = { left: -3440, top: 26, width: 3440, height: 1414 };
+  h.displays([{ id: 'philips', name: 'PHL 346E2C', workArea: display }]);
+  const region = { left: -1720, top: display.top, width: 1720, height: Math.floor(display.height * .65) };
+  const expected = planLayout(region, 2, 8, 'top-bottom');
+  assert(expected.ok);
+  h.add(30);
+  const primeTab = h.tabs.get(30);
+  delete primeTab.url; // Chrome omits URL on origins where the extension has no host grant.
+  primeTab.mutedInfo = { muted: true };
+  let nativePrimeBound = true;
+  const w = createWorkspace(h.api, async () => [
+    { id: 'main', tabId: 1, windowId: h.tabs.get(1).windowId },
+    { id: 'prime', tabId: 30, windowId: 30 },
+  ], undefined, (player, tab) => player.id !== 'prime' || nativePrimeBound && tab.id === 30 && tab.windowId === 30);
+  assert((await w.setArea(display, region, 'philips', 'top-bottom', undefined, 2)).ok);
+  assert((await w.enroll(false)).ok);
+  const start = h.log.length;
+  assert((await w.arrange()).ok);
+  assert.deepEqual(w.snapshot().actual, [
+    { id: 'main', bounds: expected.bounds[0] },
+    { id: 'prime', bounds: expected.bounds[1] },
+  ]);
+  assert(h.log.slice(start).every(row => row[0] === 'window'));
+  assert.deepEqual(primeTab.mutedInfo, { muted: true });
+
+  const placed = structuredClone([...h.windows]);
+  const checked = h.log.length;
+  nativePrimeBound = false;
+  assert.equal((await w.arrange()).ok, false);
+  assert.equal((await w.saveCurrentPositions()).ok, false);
+  nativePrimeBound = true;
+  h.tabs.set(31, { id: 31, windowId: 30, url: 'https://owner.example/' });
+  assert.equal((await w.arrange()).ok, false);
+  assert.deepEqual([...h.windows], placed);
+  assert.equal(h.log.length, checked, 'a rejected layout performs no browser mutations');
 });
 test('vanished parent returns the same original tab to a normal window; manually shared extra is never moved', async () => {
   const h = harness(), w = h.make(); await w.setArea(area, area); await w.enroll(); h.add(30);

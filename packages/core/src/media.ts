@@ -56,10 +56,12 @@ export function recognizeContent(input: string): Outcome<ContentRef> {
       if ((!short && u.pathname !== '/watch') || !id || !/^[A-Za-z0-9_-]{11}$/.test(id)) return invalid();
       return { status: 'ok', value: { service: 'youtube', kind: 'video', videoId: id, url: `https://www.youtube.com/watch?v=${id}` } };
     }
-    if (u.hostname === 'www.primevideo.com') {
-      const match = /^\/detail\/([A-Za-z0-9]{1,64})$/.exec(u.pathname);
+    if (u.hostname === 'www.primevideo.com' || u.hostname === 'www.amazon.com') {
+      const amazon = u.hostname === 'www.amazon.com';
+      const match = (amazon ? /^\/gp\/video\/detail\/([A-Za-z0-9]{1,64})\/?$/ : /^\/detail\/([A-Za-z0-9]{1,64})$/).exec(u.pathname);
       if (!match || input.includes('?')) return invalid();
-      return { status: 'ok', value: { service: 'prime-video', kind: 'detail', titleId: match[1], url: `https://www.primevideo.com/detail/${match[1]}` } };
+      const path = amazon ? '/gp/video/detail/' : '/detail/';
+      return { status: 'ok', value: { service: 'prime-video', kind: 'detail', titleId: match[1], url: `https://${u.hostname}${path}${match[1]}` } };
     }
     if (u.hostname === 'www.netflix.com') {
       const match = /^\/(title|watch)\/([0-9]{1,20})$/.exec(u.pathname);
@@ -86,4 +88,4 @@ export type QueueIntent = { requestId: string; revision: number } & (
   | { action: 'play'; itemId: string; slotId: string; generation: number }
   | { action: 'retry-storage' }
   | { action: 'confirm-closed' | 'focus'; slotId: string; generation: number });
-export interface MixedSnapshot { record?: MixedRecordV1; writable: boolean; error?: string; states: Record<string, string> }
+export interface MixedSnapshot { record?: MixedRecordV1; writable: boolean; error?: string; states: Record<string, string>; nativePrimeWindowSlotIds?: string[] }

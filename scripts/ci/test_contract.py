@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from finalize import finalize
 from fresh_build import REQUIRED_ASSETS, validate_output
-from run import REQUIRED, bundle, input_identity, junit
+from run import REQUIRED, bundle, check_script_syntax, input_identity, junit
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -19,9 +19,10 @@ class Contracts(unittest.TestCase):
         self.addCleanup(self.folder.cleanup)
         self.root = Path(self.folder.name)
 
-    def test_inventory_finds_tests_in_every_component_and_excludes_dependencies(self):
+    def test_inventory_finds_tests_in_every_component_and_excludes_generated_output(self):
         for name in ('tests/a.test.ts', 'packages/example/src/b.test.tsx', 'apps/example/c.test.ts',
-                     'packages/example/node_modules/ignored.test.ts'):
+                     'packages/example/node_modules/ignored.test.ts', 'apps/example/dist/ignored.test.ts',
+                     'apps/native/.build/generated/ignored.test.ts'):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
@@ -33,6 +34,17 @@ class Contracts(unittest.TestCase):
             Path(name).unlink()
         self.assertNotEqual(subprocess.run(['node', '--input-type=module', '-e', script, str(self.root)], cwd=ROOT,
                                           capture_output=True, timeout=10).returncode, 0)
+
+    def test_script_syntax_checks_native_shell_without_running_it(self):
+        scripts = self.root / 'scripts'
+        scripts.mkdir()
+        shell = scripts / 'build-native.sh'
+        shell.write_text('touch -- "${0%/*}/executed"\n')
+        check_script_syntax(self.root)
+        self.assertFalse((scripts / 'executed').exists())
+        shell.write_text('if true; then\n')
+        with self.assertRaises(subprocess.CalledProcessError):
+            check_script_syntax(self.root)
 
     def test_each_expected_test_file_must_collect_an_unskipped_case(self):
         path = self.root / 'junit.xml'
@@ -83,14 +95,21 @@ class Contracts(unittest.TestCase):
                 self.security_report()
                 self.assertEqual(finalize('security', self.root, outcome), 0 if outcome == 'success' else 1)
                 self.assertEqual(json.loads((self.root / 'metrics.json').read_text())['artifact_name'], 'security-synthetic-1')
-                self.assertIn('security-synthetic-1', (self.root / 'summary.md').read_text())
+                rendered = (self.root / 'summary.md').read_text()
+                self.assertIn('| Workflow syntax and expressions | PASS |', rendered)
+                if outcome != 'success':
+                    self.assertIn('| Runner completion | FAIL |', rendered)
+                self.assertLess(rendered.index('What was tested and why it matters'), rendered.index('Tested inputs and measurements'))
+                self.assertIn('security-synthetic-1', rendered)
             self.security_report()
             (self.root / 'secrets.json').unlink()
             self.assertEqual(finalize('security', self.root, 'success'), 1)
             report = json.loads((self.root / 'metrics.json').read_text())
             self.assertEqual(report['result'], 'FAIL')
-            self.assertIn('NOT RUN', (self.root / 'summary.md').read_text())
-            self.assertIn('security-synthetic-1', (self.root / 'summary.md').read_text())
+            rendered = (self.root / 'summary.md').read_text()
+            self.assertIn('| Redacted deliverable secret scan | NOT RUN |', rendered)
+            self.assertIn('Gaps and limits', rendered)
+            self.assertIn('security-synthetic-1', rendered)
 
     def test_bundle_report_requires_dynamically_injected_assets(self):
         data = dict(source_fingerprint='a' * 64, fixture_smoke='PASS',

@@ -1,3 +1,3 @@
-# Native macOS placeholder
+# Native TV Remote for Mac
 
-This workspace has no executable client, dependencies, build or runtime tests. Its npm manifest is workspace bookkeeping. The supported application is the Chrome extension; native protected playback is not qualified. See [architecture](../../docs/ARCHITECTURE.md).
+The executable SwiftUI Mac app lives in the [native project](../native/README.md) alongside the iPhone companion and shared Swift models. This directory retains the original npm workspace manifest for compatibility.

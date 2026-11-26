@@ -31,6 +31,17 @@ export interface UIManagedPane {
 }
 
 export interface DesktopSnapshot {
+  workerBuild?: string;
+  viewingSession?: {
+    channelId: string;
+    primeUrl: string;
+    layoutId: '2';
+    starting: boolean;
+    primeSlotId?: string;
+    canRetryPrime?: boolean;
+    canRetryTop?: boolean;
+    message?: string;
+  };
   netflixEnabled?: boolean;
   netflixCandidates?: { tabId: number; label: string }[];
   primeVideoEnabled?: boolean;

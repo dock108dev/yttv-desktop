@@ -1,17 +1,28 @@
-# YouTube TV Desktop Client
+# TV Remote
 
-A Chrome extension with a compact remote for up to four native YouTube TV and YouTube player windows, including the original. It keeps video and account controls in YouTube TV while managing playback controls, audio and window placement.
+TV Remote has native SwiftUI apps for Mac and iPhone. The Mac app opens and places two windows from YouTube TV, Prime Video, YouTube or Netflix in your signed-in Chrome profile. It uses macOS Accessibility for window placement and runs without a Chrome extension. The iPhone companion supports the original YouTube TV and Prime Video workflow. Sign-in and playback use the provider controls in Chrome.
+
+Build and install the Mac app from the repository root.
+
+```sh
+scripts/build-native-mac.sh --install
+```
+
+Open **TV Remote** from your user Applications folder and allow window placement when prompted. [Mac installation and first setup](apps/native/README.md#mac)
+
+## Legacy Chrome extension
 
 - Queue supported YouTube TV and ordinary YouTube links, then explicitly play the next item.
 - Open, arrange and control up to four native player windows with the compact remote.
+- Start a YouTube TV channel and a Prime Video event page together in a saved two-show layout. Start Prime playback in its native window.
 - Save screen layouts, manage guide channels and recover known windows after Reload.
 - Prime Video and Netflix currently support counted native attention windows; their playback controls and identity remain unavailable.
 
-Requires Google Chrome, Node.js 24 and Python 3 for development. Watching requires your own provider access; the four-window software limit does not establish account playback allowances. Safari/native clients and independent sports scores are not implemented.
+Chrome development requires Google Chrome, Node.js 24 and Python 3. Watching requires your own provider access. The extension’s four-window software limit is independent of account allowances.
 
 See [usage](START_HERE.md) for controls and [architecture](docs/ARCHITECTURE.md) for implementation boundaries.
 
-## Quickstart
+## Chrome extension quickstart
 
 From the repository root:
 

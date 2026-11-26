@@ -8,6 +8,10 @@ import { validPreferencePatch, type Preferences } from '../../../packages/storag
 export const MESSAGE_NAMESPACE = 'yttv-desktop.v1';
 export type Command =
   | { type: 'QUEUE'; intent: QueueIntent }
+  | { type: 'START_SESSION'; channelId: string; primeUrl: string; layoutId: '2' }
+  | { type: 'RETRY_SESSION_PRIME' }
+  | { type: 'SCAN_LIVE_GUIDE'; channelId?: string }
+  | { type: 'TUNE_LIVE_CHANNEL'; channelId: string; programTitle?: string }
   | { type: 'AUTO_CONNECT' | 'SAVE_CURRENT_LAYOUT' | 'NEW_SHOW' | 'OPEN_REMOTE' | 'RECONNECT_MAIN' | 'START_WORKSPACE' | 'RETURN_MAIN' | 'ARRANGE' | 'APPLY_LAYOUT' | 'GET_AREA_PICKER' | 'CANCEL_AREA_PICKER' }
   | ({ type: 'OPEN_AREA_PICKER' } & import('./area-picker-session').AreaPickerConfig)
   | { type: 'SAVE_AREA_PICKER'; area: import('../../../packages/quadbox/src/geometry').Rect; customSlots?: import('../../../packages/quadbox/src/geometry').Rect[] }
@@ -53,6 +57,12 @@ export function validCommand(value: unknown): value is Command {
   };
   switch (row.type) {
     case 'QUEUE': return Object.keys(row).every(k => ['namespace', 'type', 'intent'].includes(k)) && validQueueIntent(row.intent);
+    case 'START_SESSION': return id(row.channelId) && row.layoutId === '2' && typeof row.primeUrl === 'string' && row.primeUrl.length <= 2048 &&
+      Object.keys(row).every(k => ['namespace', 'type', 'channelId', 'primeUrl', 'layoutId'].includes(k));
+    case 'RETRY_SESSION_PRIME': return Object.keys(row).every(k => ['namespace', 'type'].includes(k));
+    case 'SCAN_LIVE_GUIDE': return row.channelId === undefined || id(row.channelId);
+    case 'TUNE_LIVE_CHANNEL': return id(row.channelId) && (row.programTitle === undefined ||
+      typeof row.programTitle === 'string' && Boolean(row.programTitle.trim()) && row.programTitle.length <= 300 && !/[\x00-\x1f]/.test(row.programTitle));
     case 'AUTO_CONNECT': case 'SAVE_CURRENT_LAYOUT': case 'NEW_SHOW': case 'OPEN_REMOTE': case 'RECONNECT_MAIN': case 'START_WORKSPACE': case 'RETURN_MAIN': case 'ARRANGE': case 'APPLY_LAYOUT': case 'GET_AREA_PICKER': case 'CANCEL_AREA_PICKER': return true;
     case 'CONNECT_PANE': return Number.isSafeInteger(row.tabId) && (row.tabId as number) > 0 && (row.verify === undefined || typeof row.verify === 'boolean');
     case 'CHOOSE_MAIN': case 'CONNECT_YOUTUBE': case 'CONNECT_PRIME_VIDEO': case 'CONNECT_NETFLIX': return Number.isSafeInteger(row.tabId) && (row.tabId as number) > 0;

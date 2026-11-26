@@ -1,9 +1,11 @@
 import { CURRENT_MANAGED_FEED_LIMIT, isManagedFeedCount } from '../../../packages/quadbox/src/policy';
 import { sanitizeWorkspaceLayout, WORKSPACE_LAYOUT_KEY } from '../../../packages/storage/src/index';
+import type { NativeViewingLayout } from '../../../packages/storage/src/viewing-session';
 import { recoveredSession, saveWorkspaceSession } from './recovery';
 import { areaIntent, boundingArea, normalizeSlots, contains, planLayout, readIntent, resolveArea, validRect, MIN_PLAYER, type LayoutMode, type AreaIntent, type Rect } from '../../../packages/quadbox/src/geometry';
 import type { ActionResult } from '../../../packages/ui/src/types';
 import type { FailureCode } from './diagnostics';
+import { isPlayerStart } from './player-window';
 export const AREA_KEY = 'yttv-desktop.tv-area.v1';
 const RETURN_KEY = 'yttv-desktop.main-return.v1';
 const EXPANDED_KEY = 'yttv-desktop.expanded-bounds.v1';
@@ -11,6 +13,7 @@ const PLACEMENT_KEY = 'yttv-desktop.placement.v1';
 const REMOTE_KEY = 'yttv-desktop.remote.v1';
 interface Player { id: string; tabId: number; windowId: number }
 interface Origin { tabId: number; windowId: number; index: number; pinned: boolean; bounds: Rect; dedicatedWindowId?: number }
+type SavedPlan = { ok: true; bounds: Rect[]; area: Rect; displayId?: string } | { ok: false; code: string; reason: string };
 const success = (message: string): ActionResult => ({ ok: true, message });
 const failure = (code: string, reason: string): ActionResult => ({ ok: false, code, reason });
 function bounds(w: chrome.windows.Window): Rect {
@@ -18,7 +21,12 @@ function bounds(w: chrome.windows.Window): Rect {
   if (!validRect(r)) throw new Error('Window bounds unavailable'); return r;
 }
 /** Geometry has no audio/navigation port. Callers serialize mutations with feed lifecycle. */
-export function createWorkspace(api: typeof chrome, players: () => Promise<Player[]>, report: (code: FailureCode) => void = () => {}) {
+export function createWorkspace(
+  api: typeof chrome,
+  players: () => Promise<Player[]>,
+  report: (code: FailureCode) => void = () => {},
+  placementMatches: (player: Player, tab: chrome.tabs.Tab) => boolean = () => true,
+) {
   let available = true;
   let layout = sanitizeWorkspaceLayout(null);
   let fallback: { intent: AreaIntent | null; mode: LayoutMode } = { intent: null, mode: 'auto' };
@@ -47,14 +55,18 @@ export function createWorkspace(api: typeof chrome, players: () => Promise<Playe
   })().catch(() => { available = false; notice = 'Workspace storage unavailable; prior records preserved. Use native controls.'; });
   const saveExpanded = () => saveWorkspaceSession(api, { [EXPANDED_KEY]: expanded ?? null });
   const saveOrigin = () => saveWorkspaceSession(api, { [RETURN_KEY]: origin ?? null });
+  function verifyPlacement(p: Player, tab: chrome.tabs.Tab) {
+    if (!placementMatches(p, tab)) throw new Error('Player window changed. Use native positioning.');
+  }
   async function dedicated(p: Player) {
     const tab = await api.tabs.get(p.tabId);
     if (tab.windowId !== p.windowId) throw new Error('Player moved; reconnect explicitly before arranging.');
     const tabs = await api.tabs.query({ windowId: p.windowId });
     if (tabs.length !== 1 || tabs[0].id !== p.tabId) throw new Error(p.id === 'main' ? 'Original player shares an owner window. Use Start TV workspace.' : 'Player shares a window with other tabs. Move it to its own Chrome window before arranging, or use native positioning.');
     if (p.id === 'main' && (origin?.tabId !== p.tabId || origin.dedicatedWindowId !== p.windowId)) throw new Error('Original player is not enrolled. Use Start TV workspace.');
+    verifyPlacement(p, tab);
   }
-  async function currentArea(mode = layout.mode, selectedIntent = intent): Promise<Rect | null> {
+  async function currentArea(mode = layout.mode, selectedIntent = intent, strictMonitor = mode !== 'auto'): Promise<Rect | null> {
     if (!selectedIntent) { notice = 'Choose a TV area first.'; return null; }
     if (mode !== 'auto' && !selectedIntent.displayId) { notice = 'Choose monitor and confirm your TV rectangle for this layout. Native positioning remains available.'; return null; }
     if (selectedIntent.displayId) {
@@ -62,13 +74,13 @@ export function createWorkspace(api: typeof chrome, players: () => Promise<Playe
       try { if (await api.permissions.contains({ permissions: ['system.display'] })) displays = await api.system.display.getInfo(); } catch { /* fallback below */ }
       const display = displays.find(d => d.id === selectedIntent!.displayId);
       if (!display || !validRect(display.workArea)) {
-        if (mode !== 'auto') { notice = 'Saved monitor or monitor access unavailable. Choose monitor and reselect the TV area; players remain unchanged. Use native positioning meanwhile.'; return null; }
+        if (strictMonitor) { notice = 'Saved monitor or monitor access unavailable. Choose monitor and reselect the TV area; players remain unchanged. Use native positioning meanwhile.'; return null; }
         const fallback = displays.find(d => validRect(d.workArea));
         if (fallback) { notice = 'Selected monitor disconnected. Recovered placement on an available monitor; choose and Apply a new TV area.'; return resolveArea(selectedIntent, fallback.workArea); }
         notice = 'Selected monitor is unavailable. Choose This screen to recover placement; players remain unchanged.';
         return null;
       }
-      if (mode !== 'auto' && (['left', 'top', 'width', 'height'] as const).some(k => display.workArea[k] !== selectedIntent!.workArea[k])) { notice = 'Saved monitor work area changed. Reselect and confirm the TV area before arranging; players remain unchanged.'; return null; }
+      if (strictMonitor && (['left', 'top', 'width', 'height'] as const).some(k => display.workArea[k] !== selectedIntent!.workArea[k])) { notice = 'Saved monitor work area changed. Reselect and confirm the TV area before arranging; players remain unchanged.'; return null; }
       return resolveArea(selectedIntent, display.workArea);
     }
     return resolveArea(selectedIntent);
@@ -80,8 +92,10 @@ export function createWorkspace(api: typeof chrome, players: () => Promise<Playe
       if (tabs.length === 1 && tabs[0].url === api.runtime.getURL('remote.html')) await api.windows.update(remoteId, { focused: true });
     } catch { /* Closing the remote never recreates it. */ }
   }
-  async function apply(rows: Player[], targets: Rect[]) {
+  async function apply(rows: Player[], targets: Rect[], checkSavedPlan?: () => Promise<boolean>) {
     const previous: { player: Player; rect: Rect; state?: chrome.windows.Window['state'] }[] = [];
+    const attempted: typeof previous = [];
+    const priorActual = actual;
     let keepRemote = false;
     try { if (remoteId) keepRemote = (await api.windows.get(remoteId)).focused === true; } catch { /* closed remote */ }
     try {
@@ -89,24 +103,34 @@ export function createWorkspace(api: typeof chrome, players: () => Promise<Playe
       actual = [];
       for (let i = 0; i < rows.length; i++) {
         const p = rows[i]; await dedicated(p);
+        attempted.push(previous[i]);
         await api.windows.update(p.windowId, { state: 'normal' });
+        await dedicated(p);
         await api.windows.update(p.windowId, targets[i]);
-        const rect = bounds(await api.windows.get(p.windowId)); actual.push({ id: p.id, bounds: rect });
+        const rect = bounds(await api.windows.get(p.windowId)); await dedicated(p);
+        actual.push({ id: p.id, bounds: rect });
         if (!contains(targets[i], rect, 2) || !contains(rect, targets[i], 2) || rect.width < MIN_PLAYER.width || rect.height < MIN_PLAYER.height) throw new Error('OS clamped player bounds. Enlarge the TV area or use fewer feeds.');
       }
-      if (layout.mode !== 'auto' && !await currentArea()) throw new Error('Saved monitor or work area changed during placement. Reselect the TV area.');
+      if (checkSavedPlan ? !await checkSavedPlan() : layout.mode !== 'auto' && !await currentArea()) throw new Error('Saved monitor or work area changed during placement. Reselect the TV area.');
       const nextPlacement = rows.map((player, i) => ({ player: { id: player.id, tabId: player.tabId, windowId: player.windowId }, rect: { ...actual[i].bounds } }));
-      await saveWorkspaceSession(api, { [PLACEMENT_KEY]: nextPlacement }); placement = nextPlacement;
+      if (checkSavedPlan) {
+        const otherPlayers = await players();
+        nextPlacement.push(...placement.filter(old => otherPlayers.some(player => player.id === old.player.id && player.tabId === old.player.tabId && player.windowId === old.player.windowId)
+          && !rows.some(row => row.id === old.player.id || row.tabId === old.player.tabId)));
+        actual = [...priorActual.filter(old => !rows.some(row => row.id === old.id)), ...actual];
+      }
+      await saveWorkspaceSession(api, { [PLACEMENT_KEY]: nextPlacement });
+      placement = nextPlacement;
       return success('Actual player bounds checked. Playback and audio choices preserved.');
     } catch (error) {
       const failures: string[] = [];
-      for (const old of previous) try {
+      for (const old of attempted) try {
         await dedicated(old.player); await api.windows.update(old.player.windowId, { state: 'normal' }); await api.windows.update(old.player.windowId, old.rect);
         if (old.state === 'maximized' || old.state === 'fullscreen') await api.windows.update(old.player.windowId, { state: old.state });
         const restored = bounds(await api.windows.get(old.player.windowId));
         if (old.state === 'normal' && (!contains(old.rect, restored, 2) || !contains(restored, old.rect, 2))) failures.push(old.player.id);
       } catch { failures.push(old.player.id); }
-      actual = []; notice = `${error instanceof Error ? error.message : 'Arrangement failed.'}${failures.length ? ` Restoration incomplete for ${failures.join(', ')}; use native positioning.` : ' Previous bounds restored.'}`;
+      actual = checkSavedPlan ? priorActual : []; notice = `${error instanceof Error ? error.message : 'Arrangement failed.'}${failures.length ? ` Restoration incomplete for ${failures.join(', ')}; use native positioning.` : ' Previous bounds restored.'}`;
       return failure('LAYOUT_UNAVAILABLE', notice);
     } finally {
       // Chrome can focus a player during state/bounds changes. Preserve an initiating remote.
@@ -135,6 +159,56 @@ export function createWorkspace(api: typeof chrome, players: () => Promise<Playe
     const plan = planLayout(area, count, 8, mode, layout.customLayouts?.[count]);
     return plan.ok ? success('Saved area and layout ready.') : failure('AREA_TOO_SMALL', plan.reason);
   }
+  async function savedPlan(count: number, nativeLayout?: NativeViewingLayout): Promise<SavedPlan> {
+    if (nativeLayout) {
+      const regions = 'slots' in nativeLayout ? nativeLayout.slots : [nativeLayout];
+      const displays = await displayGeometry();
+      const rectangles: Rect[] = [];
+      // Imported pixel bounds can land a fraction of a point off their original integer edge.
+      const snapEdge = (value: number) => Math.abs(value - Math.round(value)) <= 1e-8 ? Math.round(value) : value;
+      for (const region of regions) {
+        const matching = displays.filter(row => row.id === region.displayId);
+        if (matching.length !== 1) return { ok: false, code: 'AREA_UNAVAILABLE', reason: 'The selected monitor or display permission is unavailable. Reconnect the monitor or choose another layout.' };
+        const { bounds: frame, workArea } = matching[0];
+        const left = Math.ceil(Math.max(workArea.left, frame.left, snapEdge(frame.left + region.x * frame.width)));
+        const top = Math.ceil(Math.max(workArea.top, frame.top, snapEdge(frame.top + region.y * frame.height)));
+        const right = Math.floor(Math.min(workArea.left + workArea.width, frame.left + frame.width, snapEdge(frame.left + (region.x + region.width) * frame.width)));
+        const bottom = Math.floor(Math.min(workArea.top + workArea.height, frame.top + frame.height, snapEdge(frame.top + (region.y + region.height) * frame.height)));
+        rectangles.push({ left, top, width: right - left, height: bottom - top });
+      }
+      if ('slots' in nativeLayout) {
+        if (rectangles.length !== count) return { ok: false, code: 'LAYOUT_UNAVAILABLE', reason: 'Choose one saved position for each window.' };
+        if (rectangles.some(rect => !validRect(rect) || rect.width < MIN_PLAYER.width || rect.height < MIN_PLAYER.height)) {
+          return { ok: false, code: 'AREA_TOO_SMALL', reason: 'A saved window is too small on its display. Make that position larger or choose another layout.' };
+        }
+        const [first, second] = nativeLayout.slots;
+        return { ok: true, bounds: rectangles, area: boundingArea(rectangles), ...(first.displayId === second.displayId ? { displayId: first.displayId } : {}) };
+      }
+      const area = rectangles[0];
+      const plan = planLayout(area, count, 8, nativeLayout.mode ?? 'top-bottom');
+      return plan.ok ? { ok: true, bounds: plan.bounds, area, displayId: nativeLayout.displayId } : { ok: false, code: 'AREA_TOO_SMALL', reason: plan.reason };
+    }
+    const saved = layout.savedLayouts?.[count];
+    if (!available || !saved?.intent) return { ok: false, code: 'LAYOUT_UNAVAILABLE', reason: 'Save a layout for two shows in Set TV area first.' };
+    const area = await currentArea(saved.mode, saved.intent, true);
+    if (!area) return { ok: false, code: 'AREA_UNAVAILABLE', reason: notice };
+    const plan = planLayout(area, count, 8, saved.mode, layout.customLayouts?.[count]);
+    return plan.ok ? { ok: true, bounds: plan.bounds, area, displayId: saved.intent.displayId } : { ok: false, code: 'AREA_TOO_SMALL', reason: plan.reason };
+  }
+  async function displayGeometry() {
+    try {
+      if (await api.permissions.contains({ permissions: ['system.display'] })) {
+        return (await api.system.display.getInfo()).filter(d => validRect(d.bounds) && validRect(d.workArea))
+          .map(({ id, name, bounds, workArea }) => ({ id, name, bounds, workArea }));
+      }
+    } catch { /* The existing extension has an explicit display setup flow. */ }
+    return [];
+  }
+  async function planStillMatches(expected: Rect[], count: number, nativeLayout?: NativeViewingLayout) {
+    const latest = await savedPlan(count, nativeLayout);
+    return latest.ok && latest.bounds.length === expected.length &&
+      latest.bounds.every((rect, index) => contains(expected[index], rect) && contains(rect, expected[index]));
+  }
   async function restore() {
     await ready; if (!available) return failure('STORAGE_UNAVAILABLE', notice);
     if (!expanded) return success('No expanded arrangement to restore.');
@@ -147,7 +221,26 @@ export function createWorkspace(api: typeof chrome, players: () => Promise<Playe
     if (result.ok) { expanded = undefined; await saveExpanded(); } return result;
   }
   return {
-    ready, focusRemote, validateLayout,
+    ready, focusRemote, validateLayout, savedPlan,
+    async placeSavedSlot(count: number, order: number, player: Player, nativeLayout?: NativeViewingLayout) {
+      const plan = await savedPlan(count, nativeLayout);
+      if (!plan.ok) return plan;
+      const target = plan.bounds[order];
+      if (!target) return failure('LAYOUT_UNAVAILABLE', 'The saved layout has no position for this show.');
+      if (player.id === 'main' && !origin) {
+        // This worker-created window is already dedicated. Capture its lineage without moving the tab.
+        const tab = await api.tabs.get(player.tabId), w = await api.windows.get(player.windowId);
+        const group = await api.tabs.query({ windowId: player.windowId });
+        if (!isPlayerStart(api, tab.url) || tab.windowId !== player.windowId || group.length !== 1 || group[0].id !== player.tabId)
+          return failure('PLAYER_MOVED', 'The new player window changed before placement.');
+        const next = { tabId: player.tabId, windowId: player.windowId, index: tab.index, pinned: tab.pinned, bounds: bounds(w), dedicatedWindowId: player.windowId };
+        await saveWorkspaceSession(api, { [RETURN_KEY]: next });
+        origin = next;
+      }
+      const result = await apply([player], [target], () => planStillMatches(plan.bounds, count, nativeLayout));
+      if (result.ok) notice = 'Saved slot bounds checked in Chrome.';
+      return result;
+    },
     async isRemoteSender(sender: chrome.runtime.MessageSender) {
       if (sender.id !== api.runtime.id || sender.url !== api.runtime.getURL('remote.html')) return false;
       let tabId = sender.tab?.windowId === remoteId ? sender.tab?.id : undefined;
@@ -245,6 +338,7 @@ export function createWorkspace(api: typeof chrome, players: () => Promise<Playe
             const tab = await api.tabs.get(p.tabId), siblings = await api.tabs.query({ windowId: p.windowId }), w = await api.windows.get(p.windowId);
             if (tab.windowId !== p.windowId || siblings.length !== 1 || siblings[0].id !== p.tabId || w.state !== 'normal')
               throw Error('Each player must be in its own normal Chrome window. Current windows were not changed.');
+            verifyPlacement(p, tab);
             // Compare placement and Return identity, not changing playback metadata
             // such as audible, title or lastAccessed.
             const identity = { url: tab.url, pendingUrl: tab.pendingUrl, index: tab.index, pinned: tab.pinned };

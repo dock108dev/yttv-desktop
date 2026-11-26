@@ -1,0 +1,40 @@
+# Native guide sources and launch matching
+
+The standalone Mac app combines built-in public provider destinations, saved provider links, and an optional supplemental listings file. The iPhone receives the YouTube TV and Prime Video portion of the guide. A refresh rereads local data and preserves observation timestamps. YouTube TV’s signed-in Live guide shows what is currently airing in the viewer’s market. [YouTube TV Live guide help](https://support.google.com/youtubetv/answer/7067974?hl=en)
+
+## Coverage sample
+
+On November 25, 2026, three U.S.-relevant dates were sampled before choosing the supplemental import. The TVmaze web request left `country` unset per its documentation so global Prime Video entries were included. These counts describe this sample only.
+
+| Source | Sample or access observed | Decision |
+| --- | --- | --- |
+| TVmaze public web schedule | November 25, 26 and 27 returned 112, 104 and 102 rows respectively. Rows labeled Prime Video numbered 0, 0 and 6. One of the six described a live sports airing with a generic series link, and its displayed time disagreed with the provider schedule. None furnished an exact live event link. | Coverage and link precision were insufficient for the primary guide. The public data is CC BY-SA and requires attribution. [API and license](https://www.tvmaze.com/api) |
+| Amazon public announcements and Prime Video event pages | Public U.S. coverage announcements showed several upcoming events. Individual Prime pages supplied exact detail URLs for multiple events. A monthly schedule and a dedicated event announcement disagreed on one kickoff time. Public event detail pages can also display broadcast or pregame start times. | Import discrete, attributed observations. Keep conflicting start times visible and block automatic selection until resolved. [Monthly schedule](https://www.aboutamazon.com/news/entertainment/prime-video-november-films-shows-sports-2026) · [Dedicated schedule](https://www.aboutamazon.com/news/entertainment/black-friday-football-prime-video-nba-golf) |
+| Watchmode | The published Live API differentiates event, channel, service and player links and defines link refresh deadlines. The documentation’s examples are illustrative, and even the shared free sample requires an API key. | Candidate for a later evaluation with licensed access. Measure exact links, fallback rate, market coverage and schedule agreement before committing. [API reference](https://api.watchmode.com/docs) |
+| Gracenote | The published API offers station, market and airing evidence. The lineup TV grid is in a plan that requires sample access approval. | Candidate for lineups when access is available. Verify that it covers the signed-in YouTube TV market and separately verify event targets. [API access](https://developer.tmsapi.com/TMS_Data_Delivery_APIs) |
+
+The native import format can be populated from a permitted feed or from manually reviewed public schedule facts. Prime Video’s published APIs require managed-partner access and expose the partner’s own catalog, status or viewing data. The documented linear metadata and mRSS flows deliver partner data into Prime Video. Amazon News offers an editorial newsletter and links to Amazon’s Conditions of Use. These routes yielded no documented source for unattended refresh of the customer’s Prime Video guide. The local November 25 supplement is a dated coverage sample outside source control. Its rows expire and are refreshed by replacing the file with updated observations. Sustained Prime coverage depends on a licensed source or new attributed imports. [Prime Video API onboarding](https://videocentral.amazon.com/support/api-onboarding?language=en_US) · [Linear metadata](https://videocentral.amazon.com/support/linear-and-live-events/linear-metadata-requirements-for-content-partners?language=en_US) · [Media RSS delivery](https://videocentral.amazon.com/support/mrss-delivery?language=en_US) · [Amazon News newsletter](https://www.aboutamazon.com/subscribe) · [Prime Video U.S. applicable terms](https://www.primevideo.com/help?nodeId=202064890&tr=do)
+
+## Supplemental listings format
+
+The Mac reads `guide-import.json` under `~/Library/Application Support/TV Remote`. An empty file document is `{"schemaVersion":1,"listings":[]}`. Each listing has the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Stable, unique row identifier made from letters, digits, hyphens, or underscores. Preserve it when updating the same source observation so saved choices can see corrections. |
+| `matchKey` | Optional shared key for multiple source rows known to describe the same provider airing. Conflicting fresh titles, schedules or exact targets remain visible as separate rows. |
+| `title` and `provider` | Displayed program name and one of `yttv`, `prime-video`, `youtube` or `netflix`. |
+| `channel` | Optional YouTube TV channel name or descriptive Prime channel name for display. Use **Add Provider Link** to associate an ordinary YouTube TV watch or network URL with a setup. |
+| `startsAt` and `endsAt` | Optional scheduled boundaries as ISO 8601 timestamps with offsets. A missing boundary remains unknown. |
+| `source`, `observedAt`, `expiresAt` | Attribution label, actual observation time and the time the imported observation must be refreshed. The timestamps use ISO 8601. Reopening the file preserves its original times. |
+| `eventURL` | Optional exact provider URL. The app accepts ordinary Prime detail links, YouTube video links and Netflix title or watch links. Use provider-hosted HTTPS links with the intended title or video ID. |
+
+The import path validates the full document before replacing the working file. The catalog rechecks current rows for conflicts, expiration and changes before Start. If a replacement becomes unreadable, previously read rows remain visible without managed launch authority. Imported YouTube TV schedule metadata can link to the provider’s Live guide. Direct links come from the provider or a user entry.
+
+## Prime Video in Chrome
+
+Amazon documents browser support and a native Watch or Play step. A verified exact event URL means the app identified the intended detail page. Browser entitlement, current playback, mute, volume and playable identity remain provider-owned. Amazon’s Fire TV catalog instructions describe partner apps playing their own catalog items on that device and supply no Prime Video desktop browser playback command. [Amazon sports instructions](https://www.aboutamazon.com/news/entertainment/black-friday-football-prime-video-nba-golf) · [Amazon browser support](https://digprjsurvey.amazon.com/csad/help/node/GMCZKB22TXXZC7H9) · [Fire TV partner deep links](https://developer.amazon.com/docs/catalog/verify-deep-links-from-the-catalog)
+
+When you press **Start**, the Mac app opens and places the selected Prime Video detail window. It can ask macOS Accessibility to press an unambiguous **Play** or **Watch** control exposed for that title. A request means the app handed the control to Chrome. Check the picture in the window to confirm playback. Complete sign-in and any provider prompts in Chrome. A listing without a current exact detail URL can offer the provider’s Sports page as a browse action. [Apple Accessibility actions](https://developer.apple.com/documentation/applicationservices/1462091-axuielementperformaction) · [Owner-operated playback review](DEVELOPMENT.md#owner-operated-provider-review)
+
+The Mac’s **Play / Pause**, **Back** and **Forward** commands use native controls for the selected Prime Video window. TV Remote can send Prime’s playback shortcut after it has requested Play and verified the owned Chrome window, its single selected tab and focus in the bound title document or its named Web Player region. Back and Forward use Chrome’s toolbar buttons. If the target or control is unavailable, use the provider window directly. Playback, entitlement and audio readback remain with the provider. [Prime Video keyboard shortcuts](https://www.primevideo.com/help?nodeId=GE4VW9VWJD7FM6DR&tr=nl)

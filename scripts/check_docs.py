@@ -93,9 +93,11 @@ def main():
         folders = sorted(folder for pattern in root_manifest['workspaces'] for folder in ROOT.glob(pattern) if folder.is_dir())
         names = set()
         for folder in folders:
-            manifest = json.loads((folder / 'package.json').read_text())
             if folder / 'README.md' not in files:
                 errors.append(f'Missing workspace README: {folder.relative_to(ROOT)}')
+            if folder / 'Package.swift' in files and not (folder / 'package.json').exists():
+                continue
+            manifest = json.loads((folder / 'package.json').read_text())
             if manifest.get('private') is not True or not manifest.get('name'):
                 errors.append(f'Workspace needs a name and private manifest: {folder.relative_to(ROOT)}')
             if manifest.get('name') in names:

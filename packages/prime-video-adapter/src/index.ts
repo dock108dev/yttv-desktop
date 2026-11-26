@@ -10,7 +10,7 @@ export function createPrimeVideoAdapter(doc: Document, binding: Omit<PlayerBindi
   const documentKey = crypto.randomUUID(); let sequence = 0;
   const recognize: ProviderAdapter['recognize'] = url => {
     const r = recognizeContent(url);
-    return r.status === 'ok' && r.value.service === 'prime-video' && r.value.url === url ? r : { status: 'unsupported', code: 'PRIME_DETAIL_REQUIRED', retryable: false, fallback: 'focus-native' };
+    return r.status === 'ok' && r.value.service === 'prime-video' && r.value.url === url && url.startsWith('https://www.primevideo.com/') ? r : { status: 'unsupported', code: 'PRIME_DETAIL_REQUIRED', retryable: false, fallback: 'focus-native' };
   };
   function read(): Outcome<PlayerObservation> {
     if (!current() || binding.service !== 'prime-video') return unavailable('CONNECTION_CHANGED');

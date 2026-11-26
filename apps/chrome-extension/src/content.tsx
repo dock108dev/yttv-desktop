@@ -4,7 +4,7 @@ import { createClientBridge } from './bridge';
 import { createDOMAdapter, envelope, isMessage, validCommand, type DOMAdapter } from './adapter';
 import uiCss from '../../../packages/ui/src/styles.css?inline';
 import { createExtensionLifecycle } from './runtime';
-import { activeVideo } from '../../../packages/yttv-adapter/src/index';
+import { activateNativeGuideChannel, activeVideo, freshGuideTune, freshLiveTarget, scanLiveGuide } from '../../../packages/yttv-adapter/src/index';
 const playerKeys = new WeakMap<HTMLVideoElement, string>();
 function playerKey() {
   const player = activeVideo(document); if (!player) return undefined;
@@ -16,6 +16,19 @@ const HOST_ID = 'yttv-desktop-local-beta';
 let adapter: DOMAdapter | undefined;
 let host: HTMLElement | undefined;
 const lifecycle = createExtensionLifecycle();
+function scanGuide(channelId: string | undefined, respond: (value: unknown) => void) {
+  const controller = new AbortController();
+  const cleanup = lifecycle.addCleanup(() => controller.abort());
+  // The existing worker guide budget also bounds the scan in an owned player tab.
+  const deadline = setTimeout(() => controller.abort(), 15_000);
+  void scanLiveGuide(document, () => {
+    const observation = adapter!.getObservation();
+    void lifecycle.guard(() => chrome.runtime.sendMessage(envelope({ type: 'OBSERVE', observation })));
+    return Boolean(channelId && observation.guide.some(row => row.channel.id === channelId && (freshGuideTune(row) || freshLiveTarget(row))));
+  }, { signal: controller.signal }).then(() => respond({ ok: true }), () => respond({ ok: false }))
+    .finally(() => { clearTimeout(deadline); cleanup(); });
+  return true;
+}
 function start() {
   if (host || adapter) return;
   if (isGuideSyncURL(document.location.href)) {
@@ -25,7 +38,9 @@ function start() {
     lifecycle.addCleanup(() => adapter?.dispose());
     adapter.subscribe(observation => { void lifecycle.guard(() => chrome.runtime.sendMessage(envelope({ type: 'OBSERVE', observation }))); });
     const listener = (message: unknown, sender: chrome.runtime.MessageSender, respond: (value: unknown) => void) => {
-      if (lifecycle.active && sender.id === chrome.runtime.id && isMessage(message) && message.type === 'GET_OBSERVATION') respond(adapter!.getObservation());
+      if (!lifecycle.active || sender.id !== chrome.runtime.id || sender.tab || !isMessage(message) || !validCommand(message)) return false;
+      if (message.type === 'GET_OBSERVATION') respond(adapter!.getObservation());
+      if (message.type === 'SCAN_LIVE_GUIDE') return scanGuide(message.channelId, respond);
       return false;
     };
     void lifecycle.guard(() => { chrome.runtime.onMessage.addListener(listener); lifecycle.addCleanup(() => chrome.runtime.onMessage.removeListener(listener)); });
@@ -100,6 +115,10 @@ function start() {
   const runtimeListener = (message: unknown, _sender: chrome.runtime.MessageSender, sendResponse: (value: unknown) => void) => {
     if (!lifecycle.active) return false;
     if (_sender.id !== chrome.runtime.id || !isMessage(message) || !validCommand(message)) return false;
+    if (!_sender.tab && message.type === 'SCAN_LIVE_GUIDE') return scanGuide(message.channelId, sendResponse);
+    if (!_sender.tab && message.type === 'TUNE_LIVE_CHANNEL') {
+      sendResponse({ ok: activateNativeGuideChannel(document, message.channelId, message.programTitle) }); return false;
+    }
     if (message.type === 'GET_OBSERVATION') {
       const observation = adapter!.getObservation(), key = playerKey();
       // Rebind sender document metadata after a worker wake without reinjection,

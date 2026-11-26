@@ -41,6 +41,6 @@ test('Prime bridge uses the real adapter, rejects subframes and stale/cross-serv
   const raw = await call({ type: 'bind', binding, nonce: 'nonce' }); assert.equal(raw.result.value.readiness, 'needs-attention');
   assert.equal(await call({ type: 'observe', nonce: 'stale' }), undefined);
   const result = await call({ type: 'execute', nonce: 'nonce', binding: raw.result.value.binding, command: { type: 'volume', value: 1 } }); assert.notEqual(result.result.status, 'ok'); assert.equal(v.volume, .63);
-  w.location.href = 'https://www.amazon.com/detail/Ab0123'; assert.notEqual((await call({ type: 'observe', nonce: 'nonce' })).result.status, 'ok');
+  w.location.href = 'https://www.amazon.com/gp/video/detail/B0HNDD55JZ'; assert.notEqual((await call({ type: 'observe', nonce: 'nonce' })).result.status, 'ok');
   await w.happyDOM.abort();
 });

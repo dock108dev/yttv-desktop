@@ -40,7 +40,7 @@ export function MixedQueue({ hideRecovery = false, state, send, enableYouTube, c
     <div><strong>YouTube</strong> {state.youtubeEnabled ? <small>Enabled · native watch videos</small> : <button disabled={busy || !enableYouTube} onClick={() => { const request = enableYouTube!(); void request.then(r => setError(r.ok ? '' : r.reason ?? 'Access denied. Use native YouTube.')); }}>Enable YouTube</button>}
       {state.youtubeEnabled && state.youtubeCandidates?.map(p => <button key={p.tabId} disabled={busy || !connectYouTube} onClick={() => void connectYouTube!(p.tabId).then(r => setError(r.ok ? '' : r.reason ?? 'Use native controls.'))}>Connect {p.label}</button>)}
     </div>
-    <div><strong>Prime Video</strong> {state.primeVideoEnabled ? <small>Enabled · native attention only</small> : <button disabled={busy || !enablePrimeVideo} onClick={() => { const request = enablePrimeVideo!(); void request.then(r => setError(r.ok ? '' : r.reason ?? 'Access denied. Use native Prime Video.')); }}>Enable Prime Video</button>}
+    <div><strong>Prime Video</strong> {state.primeVideoEnabled ? <small>primevideo.com access enabled</small> : <><button disabled={busy || !enablePrimeVideo} onClick={() => { const request = enablePrimeVideo!(); void request.then(r => setError(r.ok ? '' : r.reason ?? 'Access denied. Use native Prime Video.')); }}>Enable Prime Video</button><small>Required for primevideo.com links.</small></>}
       {state.primeVideoEnabled && state.primeVideoCandidates?.map(p => <button key={p.tabId} disabled={busy || !connectPrimeVideo} onClick={() => void connectPrimeVideo!(p.tabId).then(r => setError(r.ok ? '' : r.reason ?? 'Use native controls.'))}>Connect {p.label}</button>)}
     </div>
     <div><strong>Netflix</strong> {state.netflixEnabled ? <small>Enabled · native attention only</small> : <button disabled={busy || !enableNetflix} onClick={() => { const request = enableNetflix!(); void request.then(r => setError(r.ok ? '' : r.reason ?? 'Access denied. Use native Netflix.')); }}>Enable Netflix</button>}
@@ -48,7 +48,7 @@ export function MixedQueue({ hideRecovery = false, state, send, enableYouTube, c
     </div>
     <details><summary>{editing ? 'Edit video' : 'Add video'}</summary>
       <label>Service<select disabled={disabled} value={service} onChange={e => setService(e.target.value)}><option value="yttv">YouTube TV</option><option value="youtube">YouTube</option><option value="prime-video">Prime Video</option><option value="netflix">Netflix</option></select></label>
-      {service === 'yttv' ? <label>Channel<select disabled={disabled} value={channel || state.guide[0]?.channel.id || ''} onChange={e => setChannel(e.target.value)}>{state.guide.map(g => <option key={g.channel.id} value={g.channel.id}>{g.channel.name}</option>)}</select></label> : <><label>Video link<input ref={addInput} disabled={disabled} type="url" maxLength={2048} value={link} onChange={e => setLink(e.target.value)} /></label><small>{service === 'youtube' ? state.youtubeEnabled ? 'Ordinary watch links and youtu.be links. Advancement is manual.' : 'Enable YouTube to launch. You can save links now.' : service === 'prime-video' ? 'Canonical primevideo.com/detail links only. Finish selection in Prime Video; remote playback is unverified.' : 'Netflix title/watch links only. Finish selection in Netflix; remote playback is unverified.'}</small></>}
+      {service === 'yttv' ? <label>Channel<select disabled={disabled} value={channel || state.guide[0]?.channel.id || ''} onChange={e => setChannel(e.target.value)}>{state.guide.map(g => <option key={g.channel.id} value={g.channel.id}>{g.channel.name}</option>)}</select></label> : <><label>Video link<input ref={addInput} disabled={disabled} type="url" maxLength={2048} value={link} onChange={e => setLink(e.target.value)} /></label><small>{service === 'youtube' ? state.youtubeEnabled ? 'Ordinary watch links and youtu.be links. Advancement is manual.' : 'Enable YouTube to launch. You can save links now.' : service === 'prime-video' ? 'Use a plain amazon.com/gp/video/detail or primevideo.com/detail link. Amazon links require no extra site access. Start playback in the Prime Video window.' : 'Netflix title/watch links only. Finish selection in Netflix; remote playback is unverified.'}</small></>}
       <label>Name<input disabled={disabled} maxLength={200} value={label} onChange={e => setLabel(e.target.value)} /></label>
       <button disabled={disabled || !record || !editing && record.items.length >= 100} onClick={() => void add()}>{editing ? 'Save video' : 'Add to queue'}</button>
       {editing && <button onClick={() => { setEditing(undefined); setLabel(''); setLink(''); }}>Cancel edit</button>}
@@ -65,16 +65,29 @@ export function MixedQueue({ hideRecovery = false, state, send, enableYouTube, c
       </select></label>
       <ol>{record.items.map((item, index) => {
         const claim = record.claims.find(c => c.itemId === item.id);
-        return <li key={item.id}><strong>{item.label}</strong><small>{item.content.service} · {claim ? mixed.states[claim.slotId] ?? 'Interrupted — retry explicitly' : item.content.service === 'netflix' ? state.netflixEnabled ? 'Native attention required' : 'Enable Netflix' : item.content.service === 'prime-video' ? state.primeVideoEnabled ? 'Native attention required' : 'Enable Prime Video' : item.content.service === 'yttv' || item.content.service === 'youtube' && state.youtubeEnabled ? 'Waiting' : 'Unsupported playback'}</small><div className="actions">
-          <button disabled={disabled || !selected} onClick={() => { const target = claim ? record.slots.find(s => s.id === claim.slotId) : selected; if (target) void run({ ...base(), action: 'play', itemId: item.id, slotId: target.id, generation: target.generation }); }}>{claim ? 'Retry' : 'Play next'}</button>
+        const content = item.content;
+        const amazonPrime = content.service === 'prime-video' && content.url.startsWith('https://www.amazon.com/gp/video/detail/');
+        const nativeWindow = claim && mixed.nativePrimeWindowSlotIds?.includes(claim.slotId);
+        const status = claim ? mixed.states[claim.slotId] ?? 'Interrupted — retry explicitly'
+          : amazonPrime ? 'Opens in Chrome'
+          : content.service === 'netflix' ? state.netflixEnabled ? 'Native attention required' : 'Enable Netflix'
+          : content.service === 'prime-video' ? state.primeVideoEnabled ? 'Native attention required' : 'Enable Prime Video'
+          : content.service === 'yttv' || content.service === 'youtube' && state.youtubeEnabled ? 'Waiting' : 'Unsupported playback';
+        return <li key={item.id}><strong>{item.label}</strong><small>{content.service} · {status}</small><div className="actions">
+          <button disabled={disabled || !claim && !selected} onClick={() => {
+            const target = claim ? record.slots.find(s => s.id === claim.slotId) : selected;
+            if (!target) return;
+            const slot = { slotId: target.id, generation: target.generation };
+            void run(nativeWindow ? { ...base(), action: 'focus', ...slot } : { ...base(), action: 'play', itemId: item.id, ...slot });
+          }}>{nativeWindow ? 'Focus Prime Video' : claim ? 'Retry' : amazonPrime ? 'Open Prime Video' : 'Play next'}</button>
           <button disabled={disabled || Boolean(claim) || index === 0} aria-label={`Move ${item.label} up`} onClick={() => void run({ ...base(), action: 'move', itemId: item.id, offset: -1 })}>Up</button>
           <button disabled={disabled || Boolean(claim) || index === record.items.length - 1} aria-label={`Move ${item.label} down`} onClick={() => void run({ ...base(), action: 'move', itemId: item.id, offset: 1 })}>Down</button>
           <button disabled={disabled || Boolean(claim)} onClick={e => { setEditing(item.id); setService(item.content.service); setLabel(item.label); if (item.content.service === 'yttv') setChannel(item.content.channelId); else setLink(item.content.url); const details = e.currentTarget.closest('section')!.querySelector('details')!; details.open = true; details.querySelector('select')?.focus(); }}>Edit</button>
-          {claim && <button disabled={disabled} onClick={() => void run({ ...base(), action: 'cancel', itemId: item.id })}>Cancel launch</button>}
+          {claim && !nativeWindow && <button disabled={disabled} onClick={() => void run({ ...base(), action: 'cancel', itemId: item.id })}>Cancel launch</button>}
           <button disabled={disabled} aria-label={`Remove queued ${item.label}`} onClick={() => void run({ ...base(), action: 'remove', itemId: item.id }).then(ok => { if (ok) heading.current?.focus(); })}>Remove</button>
         </div></li>;
       })}</ol>
-      <h2>Now playing slots</h2>
+      <h2>Managed windows</h2>
       {record.slots.filter(s => record.ownership.some(o => o.slotId === s.id)).map(s => {
         const owner = record.ownership.find(o => o.slotId === s.id);
         return <div key={s.id}><strong>Slot {s.order + 1}{owner ? ` · ${owner.service} · ${state.panes.find(p => p.tabId === owner.tabId)?.channelName ?? 'Native player'}` : ''}</strong><small>{mixed.states[s.id] ?? (owner ? owner.service === 'prime-video' || owner.service === 'netflix' ? 'Identity unverified · use native controls' : 'Connected · use controls below' : 'Empty')}</small>
@@ -89,7 +102,9 @@ export function MixedQueue({ hideRecovery = false, state, send, enableYouTube, c
 export function MixedRecovery({ state, send }: { state: DesktopSnapshot; send(intent: QueueIntent): Promise<ActionResult> }) {
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const mixed = state.mixed, record = mixed?.record;
-  const slots = record?.slots.filter(s => record.claims.some(c => c.slotId === s.id) || record.ownership.some(o => o.slotId === s.id) && mixed?.states[s.id]?.includes('unavailable')) ?? [];
+  const slots = record?.slots.filter(s => !mixed?.nativePrimeWindowSlotIds?.includes(s.id) && (
+    record.claims.some(c => c.slotId === s.id) || record.ownership.some(o => o.slotId === s.id) && mixed?.states[s.id]?.includes('unavailable')
+  )) ?? [];
   if (!slots.length) return null;
   const opening = Boolean(state.openingDefaultShow);
   return <section className="launch-recovery" aria-label="Interrupted opening" role="status">

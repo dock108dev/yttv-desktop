@@ -1,6 +1,12 @@
 # Error handling and incident response
 
-## Implemented failure behavior
+## Standalone Mac app
+
+If TV Remote cannot validate its private application-support directory, it refuses preference writes and guide imports. Keep the existing directory and resolve ownership or permissions before retrying. A malformed import leaves the last readable file in place.
+
+Window startup verifies the preparation window and placement before dispatching the provider redirect. A loopback timeout or failed send reports a handoff error. A successful send confirms local dispatch. Check the Chrome window for provider navigation or playback. TV Remote can clean up a window that still displays its preparation page and leaves a window alone once its identity has changed.
+
+## Chrome extension failure behavior
 
 | Boundary | Behavior and fallback |
 | --- | --- |
